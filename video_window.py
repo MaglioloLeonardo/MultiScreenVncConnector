@@ -1,0 +1,661 @@
+"""Compression: the whole remote display as one H.264 stream, made by the server's graphics card.
+
+The stream travels in an SSH session of its own. Mouse, keyboard and clipboard go to the VNC server,
+through the tunnel that is already open.
+
+It needs PyAV and pygame-ce, which are already inside the .exe.
+"""
+from __future__ import annotations
+
+import collections
+import os
+import queue
+import re
+import socket
+import struct
+import threading
+import time
+from dataclasses import dataclass
+
+FPS = 30                # frames per second
+KEY_SECONDS = 10        # time between complete frames; 0 = all complete, much more bandwidth
+DROP_WAIT = 5           # seconds the window waits to be closed by the program when the tunnel drops
+
+
+class VideoError(Exception):
+    """Something to tell the user."""
+
+
+@dataclass(frozen=True)
+class VideoOptions:
+    disp: int
+    vnc_port: int       # on this PC, where the tunnel starts
+    password: str       # of the VNC server
+    name: str = ""
+    mbit: int = 8       # most bandwidth used; keep it below the server's upload
+    quality: int = 23   # 18 = nearly perfect, 30 = lighter
+    fullscreen: bool = False
+    view_only: bool = False
+    user: str = ""      # who logs in on the server
+    users: tuple[str, ...] = ()     # the other user names the program can log in with
+
+
+# ───────────────────────── Command run on the server ─────────────────────────
+def find_screen_script(disp: int, port: int) -> str:
+    """First part of the remote command: finds the X screen to capture.
+
+    Its number may differ from the port's (port 6002 but screen :2, for example), so it is read from
+    the VNC server listening on that port, along with its authorization file. If the screen does not
+    exist, it writes what it found on stderr.
+
+    X lets in only those who have the screen's key, normally a file that only its own user can read.
+    If no key works it writes whose screen it is, so that the program can try again as that user.
+    """
+    return (
+        f"I=$(ss -Hltnp 'sport = :{port}' 2>/dev/null | grep -o 'pid=[0-9]*'"
+        " | head -n 1 | cut -d= -f2); "
+        f"[ -n \"$I\" ] || I=$(pgrep -f '[-]rfbport {port}' | head -n 1); "
+        "D=; A=; K=; "
+        "if [ -n \"$I\" ] && [ -r /proc/$I/cmdline ]; then "
+        "set -- $(tr '\\0' ' ' </proc/$I/cmdline); "
+        "while [ $# -gt 0 ]; do case $1 in "
+        ":[0-9]*) D=${D:-$1};; -display) D=$2;; -auth) A=$2;; "
+        "esac; shift; done; "
+        "[ -n \"$D\" ] || D=$(tr '\\0' '\\n' </proc/$I/environ 2>/dev/null"
+        " | sed -n 's/^DISPLAY=//p'); "
+        "[ -r /proc/$I/environ ] && K=$(tr '\\0' '\\n' </proc/$I/environ"
+        " | sed -n 's/^XAUTHORITY=//p'); fi; "
+        f"D=${{D:-:{disp}}}; "
+        "N=${D#:}; N=${N%%.*}; "
+        "if [ ! -S /tmp/.X11-unix/X$N ]; then echo VTM:noscreen >&2; "
+        "{ echo Screen wanted: $D; "
+        "echo Screens present: $(ls /tmp/.X11-unix 2>/dev/null); "
+        f"echo Program on port {port}: "
+        "$(ps -o user=,comm= -p ${I:-0} 2>/dev/null); "
+        "ps -eo user=,args= | grep -E '[X][a-z0-9]*vnc|[x]11vnc|[x]0vnc|"
+        f"[w]ayvnc|[d]ocker-proxy.* {port} ' "
+        "| sed 's/-passwd [^ ]*/-passwd ***/' | cut -c1-110 | head -n 6; "
+        "} >&2; exit 4; fi; "
+        "R=; for k in \"$A\" \"$K\" '' \"$HOME/.Xauthority\"; do "
+        "unset XAUTHORITY; "
+        "if [ -n \"$k\" ]; then [ -f \"$k\" ] && [ -r \"$k\" ] || continue; export XAUTHORITY=\"$k\"; fi; "
+        "W=$(ffmpeg -nostdin -hide_banner -loglevel error -f x11grab -video_size 16x16 -i $D"
+        " -frames:v 1 -f null - 2>&1) && { R=1; break; }; done; "
+        "if [ -z \"$R\" ]; then "
+        # The VNC server can see the screen, so its user is the right one.
+        "U=$(ps -o user:32= -p ${I:-0} 2>/dev/null); "
+        "echo \"VTM:denied ${U:-$(stat -c %U /tmp/.X11-unix/X$N 2>/dev/null)}\" >&2; "
+        "echo \"$W\" >&2; exit 5; fi; "
+    )
+
+
+def video_script(options: VideoOptions, remote_port: int, width: int, height: int) -> str:
+    """Command run on the server: captures the display, compresses it and sends it.
+
+    It tries NVENC (NVIDIA), then VAAPI (Intel/AMD), then the processor if no graphics card can be
+    used. The "VTM:" lines on stderr say what it chose.
+    """
+    limit = f"-maxrate {options.mbit}M -bufsize {max(1, options.mbit * 1000 // 4)}k"
+    gop = FPS * KEY_SECONDS or 1
+    ff = "ffmpeg -nostdin -hide_banner -loglevel error"
+    source = (f"-fflags nobuffer -f x11grab -draw_mouse 0 "
+              f"-framerate {FPS} -video_size {width}x{height} -i $D")
+    sample = "-f lavfi -i color=s=640x360:r=30 -frames:v 3"
+    target = (f"-an -g {gop} -bf 0 -flvflags no_duration_filesize "
+              "-flush_packets 1 -f flv pipe:1")
+    nvenc = (f"-c:v h264_nvenc -preset p4 -tune ull -rc vbr "
+             f"-cq {options.quality} -b:v 0 {limit} -delay 0 -zerolatency 1")
+    vaapi = f"-vf format=nv12,hwupload -c:v h264_vaapi -b:v {options.mbit}M {limit}"
+    cpu = (f"-pix_fmt yuv420p -c:v libx264 -preset veryfast "
+           f"-tune zerolatency -crf {options.quality} {limit}")
+    return (
+        "command -v ffmpeg >/dev/null || { echo VTM:noffmpeg >&2; exit 3; }; "
+        + find_screen_script(options.disp, remote_port) +
+        f"E=$({ff} {sample} {nvenc} -f null - 2>&1) && "
+        f"{{ echo VTM:nvenc >&2; exec {ff} {source} {nvenc} {target}; }}; "
+        "for d in /dev/dri/renderD*; do "
+        f"{ff} -vaapi_device $d {sample} {vaapi} -f null - >/dev/null 2>&1 && "
+        "{ echo VTM:vaapi >&2; "
+        f"exec {ff} -vaapi_device $d {source} {vaapi} {target}; }}; done; "
+        "echo VTM:cpu $E >&2; "
+        f"exec {ff} {source} {cpu} {target}"
+    )
+
+
+# ───────────────────────── VNC: mouse, keyboard and clipboard only ─────────────────────────
+def _table(text):
+    return [int(n) - 1 for n in text.split()]
+
+
+_IP = [b - 1 - 8 * k for b in (58, 60, 62, 64, 57, 59, 61, 63)
+       for k in range(8)]
+_E = [(4 * i + j - 1) % 32 for i in range(8) for j in range(6)]
+_P = _table("16 7 20 21 29 12 28 17 1 15 23 26 5 18 31 10 "
+            "2 8 24 14 32 27 3 9 19 13 30 6 22 11 4 25")
+_PC1 = _table("57 49 41 33 25 17 9 1 58 50 42 34 26 18 10 2 59 51 43 35 27 19 "
+              "11 3 60 52 44 36 63 55 47 39 31 23 15 7 62 54 46 38 30 22 14 6 "
+              "61 53 45 37 29 21 13 5 28 20 12 4")
+_PC2 = _table("14 17 11 24 1 5 3 28 15 6 21 10 23 19 12 4 26 8 16 7 27 20 13 2 "
+              "41 52 31 37 47 55 30 40 51 45 33 48 44 49 39 56 34 53 46 42 50 "
+              "36 29 32")
+_SBOX = [[int(c, 16) for c in box] for box in (
+    "e4d12fb83a6c59070f74e2d1a6cb953841e8d62bfc973a50fc8249175b3ea06d",
+    "f18e6b34972dc05a3d47f28ec01a69b50e7ba4d158c6932fd8a13f42b67c05e9",
+    "a09e63f51dc7b428d709346a285ecbf1d6498f30b12c5ae71ad069874fe3b52c",
+    "7de3069a1285bc4fd8b56f03472c1ae9a690cb7df13e52843f06a1d8945bc72e",
+    "2c417ab6853fd0e9eb2c47d150fa3986421bad78f9c5630eb8c71e2d6f09a453",
+    "c1af92680d34e75baf427c9561de0b389ef528c3704a1db6432c95fabe17608d",
+    "4b2ef08d3c975a61d0b7491ae35c2f8614bdc37eaf6805926bd814a7950fe23c",
+    "d2846fb1a93e50c71fd8a374c56b0e927b419ce206adf35821e74a8dfc90356b",
+)]
+
+def des_encrypt(key: bytes, block: bytes) -> bytes:
+    """DES of one 8-byte block: VNC authentication requires it."""
+    def bits(data):
+        return [byte >> (7 - i) & 1 for byte in data for i in range(8)]
+
+    k = [bits(key)[i] for i in _PC1]
+    b = [bits(block)[i] for i in _IP]
+    left, right = b[:32], b[32:]
+    for rnd in range(16):
+        for _ in range(1 if rnd in (0, 1, 8, 15) else 2):
+            k = k[1:28] + k[:1] + k[29:] + k[28:29]
+        x = [right[e] ^ k[p] for e, p in zip(_E, _PC2)]
+        out = []
+        for i in range(8):
+            c = x[6 * i:6 * i + 6]
+            row, col = c[0] * 2 + c[5], c[1] * 8 + c[2] * 4 + c[3] * 2 + c[4]
+            v = _SBOX[i][row * 16 + col]
+            out += [v >> 3 & 1, v >> 2 & 1, v >> 1 & 1, v & 1]
+        left, right = right, [a ^ out[p] for a, p in zip(left, _P)]
+    final = right + left
+    res = [0] * 64
+    for i, src in enumerate(_IP):
+        res[src] = final[i]
+    return bytes(int("".join(map(str, res[i:i + 8])), 2) for i in range(0, 64, 8))
+
+
+class RfbInput:
+    """Minimal VNC client: it never asks for images, it only sends input."""
+
+    def __init__(self, port: int, password: str, on_clipboard, on_close):
+        self.password, self.on_clipboard, self.on_close = password, on_clipboard, on_close
+        try:
+            self.sock = socket.create_connection(("127.0.0.1", port), 10)
+            self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            self.handshake()
+            self.sock.settimeout(None)
+        except (OSError, EOFError) as exc:
+            raise VideoError(f"The VNC server does not answer through the tunnel (port {port}): "
+                             f"the display may be off.\n\n{exc}") from exc
+        threading.Thread(target=self.reader, daemon=True).start()
+
+    def recv(self, n: int) -> bytes:
+        data = bytearray()
+        while len(data) < n:
+            chunk = self.sock.recv(min(65536, n - len(data)))
+            if not chunk:
+                raise EOFError("connection closed by the VNC server")
+            data += chunk
+        return bytes(data)
+
+    def reason(self) -> str:
+        size, = struct.unpack("!I", self.recv(4))
+        return self.recv(min(size, 4096)).decode("latin-1")
+
+    def handshake(self) -> None:
+        banner = self.recv(12)
+        if not banner.startswith(b"RFB "):
+            raise VideoError("What answers on that port is not a VNC server.")
+        minor = 3
+        if banner >= b"RFB 003.007":
+            minor = 8 if banner >= b"RFB 003.008" else 7
+        self.sock.sendall(b"RFB 003.%03d\n" % minor)
+        if minor == 3:
+            security, = struct.unpack("!I", self.recv(4))
+            if security == 0:
+                raise VideoError("VNC server: " + self.reason())
+        else:
+            count = self.recv(1)[0]
+            if count == 0:
+                raise VideoError("VNC server: " + self.reason())
+            offered = self.recv(count)
+            security = next((t for t in (2, 1) if t in offered), None)
+            if security is None:
+                raise VideoError("The VNC server requires a kind of access that is not supported "
+                                 f"{list(offered)}.\n\nAdd VncAuth to its SecurityTypes.")
+            self.sock.sendall(bytes([security]))
+        if security == 2:
+            # The protocol uses the first 8 characters, with the bits of each byte reversed.
+            raw = self.password.encode("latin-1")[:8].ljust(8, b"\0")
+            key = bytes(int(f"{c:08b}"[::-1], 2) for c in raw)
+            challenge = self.recv(16)
+            self.sock.sendall(des_encrypt(key, challenge[:8]) + des_encrypt(key, challenge[8:]))
+        if security == 2 or minor == 8:
+            if struct.unpack("!I", self.recv(4))[0] != 0:
+                why = self.reason() if minor == 8 else "wrong password"
+                raise VideoError("The VNC server refused access: " + why)
+        self.sock.sendall(b"\x01")          # shared: it does not disconnect the others
+        self.width, self.height = struct.unpack("!HH", self.recv(4))
+        self.pixel_bytes = self.recv(16)[0] // 8
+        self.recv(struct.unpack("!I", self.recv(4))[0])
+        self.sock.sendall(struct.pack("!BxHi", 2, 1, 0))    # Raw only
+
+    def reader(self) -> None:
+        try:
+            while True:
+                kind = self.recv(1)[0]
+                if kind == 0:               # images nobody asked for: thrown away
+                    for _ in range(struct.unpack("!xH", self.recv(3))[0]):
+                        _, _, w, h, _ = struct.unpack("!HHHHi", self.recv(12))
+                        self.recv(w * h * self.pixel_bytes)
+                elif kind == 1:
+                    count = struct.unpack("!xHH", self.recv(5))[1]
+                    self.recv(6 * count)
+                elif kind == 3:
+                    size, = struct.unpack("!3xI", self.recv(7))
+                    self.on_clipboard(self.recv(size).decode("latin-1"))
+                elif kind != 2:             # 2 = bell
+                    break
+        except (OSError, EOFError):
+            pass
+        self.on_close()
+
+    def send(self, data: bytes) -> None:
+        try:
+            self.sock.sendall(data)
+        except OSError:
+            pass                            # reader() notices
+
+    def key(self, down: bool, keysym: int) -> None:
+        self.send(struct.pack("!BBxxI", 4, down, keysym))
+
+    def pointer(self, x: int, y: int, buttons: int) -> None:
+        self.send(struct.pack("!BBHH", 5, buttons, x, y))
+
+    def clipboard(self, text: str) -> None:
+        data = text.replace("\r\n", "\n").encode("latin-1", "replace")
+        self.send(struct.pack("!B3xI", 6, len(data)) + data)
+
+    def close(self) -> None:
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        self.sock.close()
+
+
+def keysym_for(ch: str) -> int:
+    code = ord(ch)
+    if 0x20 <= code <= 0x7E or 0xA0 <= code <= 0xFF:
+        return code
+    return 0x20AC if ch == "\u20ac" else 0x01000000 | code
+
+
+# ───────────────────────── Window ─────────────────────────
+class VideoWindow:
+    """`start_stream(script, user)` runs a command on the server. What it returns has `stdout`,
+    `messages()` (lines the command writes on stderr), `explain()` (why SSH failed, if it did)
+    and `close()`."""
+
+    def __init__(self, options: VideoOptions, remote_port: int, start_stream):
+        os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
+        import av
+        import pygame
+        self.av, self.pg = av, pygame
+        self.options, self.remote_port, self.start_stream = options, remote_port, start_stream
+        self.stream = None
+        self.user = options.user    # who captures the screen
+        self.owner = None           # whose screen it is, when the server does not let `user` in
+        self.no_screen = False
+        self.lock = threading.Lock()
+        self.frame = None           # last decoded frame
+        self.pending = False        # a "frame" event is already in the queue
+        self.frames = self.bytes = 0
+        self.encoder = None
+        self.notes = collections.deque(maxlen=20)
+        self.message = "Starting the video..."
+        self.message_until = float("inf")
+        self.ending = None          # (when, error to show or None) once a connection is lost
+        self.buttons = 0
+        self.pos = (0, 0)
+        self.down = {}              # pressed keys: scancode -> keysym
+        self.last_clip = None
+        self.full = options.fullscreen
+        self.view = (0, 0, 1, 1)    # area of the video inside the window
+        self.events: queue.Queue = queue.Queue()
+        self.wake = None
+
+    # ── opening and closing ──
+    def run(self) -> None:
+        pg = self.pg
+        self.rfb = RfbInput(self.options.vnc_port, self.options.password,
+                            lambda text: self.post("clip", text), lambda: self.post("vnc_closed"))
+        self.width, self.height = self.rfb.width & ~1, self.rfb.height & ~1     # H.264 wants even sizes
+        try:
+            pg.display.init()
+            pg.font.init()
+            self.wake = pg.event.custom_type()
+            self.font = pg.font.Font(None, 24)
+            self.open_window()
+            pg.key.set_repeat(400, 33)
+            pg.key.start_text_input()
+            self.open_stream()
+            self.loop()
+        finally:
+            self.release_keys()
+            self.rfb.close()
+            if self.stream is not None:
+                self.stream.close()
+            pg.quit()
+
+    def open_stream(self) -> None:
+        if self.stream is not None:
+            self.stream.close()
+        self.notes.clear()
+        self.owner = None
+        self.stream = self.start_stream(
+            video_script(self.options, self.remote_port, self.width, self.height), self.user)
+        self.err_thread = threading.Thread(target=self.read_messages, daemon=True)
+        self.err_thread.start()
+        threading.Thread(target=self.read_video, daemon=True).start()
+
+    def open_window(self) -> None:
+        pg = self.pg
+        if self.full:
+            self.screen = pg.display.set_mode((0, 0), pg.FULLSCREEN)
+        else:
+            sw, sh = pg.display.get_desktop_sizes()[0]
+            k = min(1, sw * 0.95 / self.width, sh * 0.88 / self.height)
+            self.screen = pg.display.set_mode((int(self.width * k), int(self.height * k)), pg.RESIZABLE)
+        self.set_title()
+
+    def set_title(self, extra: str = "") -> None:
+        names = {None: "starting", "nvenc": "NVIDIA GPU", "vaapi": "GPU (VAAPI)", "cpu": "CPU, no GPU available"}
+        name = f" {self.options.name}" if self.options.name else ""
+        extra = (f" as {self.user}" if self.user != self.options.user else "") + extra
+        self.pg.display.set_caption(f"Display :{self.options.disp}{name} - {self.width}x{self.height} - "
+                                    f"{names.get(self.encoder, self.encoder)}{extra}")
+
+    # ── other threads ──
+    def post(self, kind: str, value=None) -> None:
+        self.events.put((kind, value))
+        if self.wake is not None:
+            try:
+                self.pg.event.post(self.pg.event.Event(self.wake))
+            except self.pg.error:
+                pass                        # window already closed
+
+    def read_messages(self) -> None:
+        for line in self.stream.messages():
+            if line.startswith("VTM:noscreen"):
+                self.no_screen = True       # the details are in the next lines
+            elif line.startswith("VTM:denied"):
+                self.owner = line[len("VTM:denied"):].strip()
+            elif line.startswith("VTM:"):
+                self.post("encoder", line[4:])
+            else:
+                self.notes.append(line)
+
+    def read_video(self) -> None:
+        """Read the FLV stream and decode each frame at once."""
+        read = self.stream.stdout.read
+        codec = None
+        try:
+            if read(13)[:3] == b"FLV":
+                while True:
+                    head = read(11)
+                    if len(head) < 11:
+                        break
+                    body = read(int.from_bytes(head[1:4], "big"))
+                    if len(read(4)) < 4:
+                        break
+                    self.bytes += len(body) + 15
+                    if head[0] != 9 or len(body) < 5:
+                        continue
+                    if body[1] == 0:        # decoder configuration
+                        codec = self.av.CodecContext.create("h264", "r")
+                        codec.extradata = body[5:]
+                        codec.thread_type = "SLICE"                 # no delay
+                        codec.flags = int(codec.flags) | 0x80000    # LOW_DELAY
+                    elif body[1] == 1 and codec is not None:
+                        for frame in codec.decode(self.av.Packet(body[5:])):
+                            self.new_frame(frame)
+        except (OSError, ValueError, self.av.error.FFmpegError) as exc:
+            self.notes.append(str(exc))
+        self.post("video_closed")
+
+    def new_frame(self, frame) -> None:
+        with self.lock:
+            self.frame = frame
+            self.frames += 1
+            wake, self.pending = not self.pending, True
+        if wake:                    # if the window is slow, frames are skipped
+            self.post("frame")
+
+    # ── main loop ──
+    def loop(self) -> None:
+        pg = self.pg
+        mark, count, size = time.monotonic(), 0, 0
+        while True:
+            motion = None
+            redraw = False
+            for e in [pg.event.wait(500)] + pg.event.get():
+                if e.type == pg.MOUSEMOTION:
+                    motion = e.pos
+                    continue
+                if motion is not None and e.type in (pg.MOUSEBUTTONDOWN, pg.MOUSEBUTTONUP, pg.MOUSEWHEEL):
+                    self.point(motion)
+                    motion = None
+                if e.type == pg.QUIT:
+                    return
+                if e.type in (pg.WINDOWSIZECHANGED, pg.WINDOWEXPOSED):
+                    redraw = True
+                self.on_input(e)
+            if motion is not None:
+                self.point(motion)
+            while True:
+                try:
+                    kind, value = self.events.get_nowait()
+                except queue.Empty:
+                    break
+                redraw |= self.on_message(kind, value)
+            now = time.monotonic()
+            if self.ending and now > self.ending[0]:
+                if self.ending[1]:
+                    raise self.ending[1]
+                return
+            if self.message and now > self.message_until:
+                self.message = None
+                redraw = True
+            if redraw:
+                self.paint()
+            if now - mark >= 1 and self.encoder and not self.ending:
+                fps = (self.frames - count) / (now - mark)
+                mbit = (self.bytes - size) * 8e-6 / (now - mark)
+                self.set_title(f" - {fps:.0f} fps, {mbit:.1f} Mbit/s")
+                mark, count, size = now, self.frames, self.bytes
+
+    def on_message(self, kind: str, value) -> bool:
+        if kind == "frame":
+            if self.message_until == float("inf"):
+                self.message = None
+        elif kind == "clip":
+            self.last_clip = value
+            try:
+                self.pg.scrap.put_text(value.replace("\n", "\r\n"))
+            except self.pg.error:
+                pass
+        elif kind == "encoder":
+            name, _, why = value.partition(" ")
+            if name == "noffmpeg":
+                raise VideoError("ffmpeg is missing on the server. Install it there with:\n\n"
+                                 "sudo apt install ffmpeg")
+            self.encoder = name
+            self.set_title()
+            if name == "cpu":
+                why = re.sub(r"\[[^]]*\] *", "", why)
+                self.message = f"No GPU available on the server, using its CPU. {why}"[:90]
+                self.message_until = time.monotonic() + 10
+        elif kind == "vnc_closed":
+            # Tunnel or display closed. If the line dropped, the program closes this window and
+            # opens it again when the tunnel is back: it only has to find it still here.
+            self.ending = time.monotonic() + DROP_WAIT, None
+            self.message, self.message_until = "Connection lost.", float("inf")
+        elif kind == "video_closed" and not self.ending:
+            self.err_thread.join(timeout=1)
+            if self.owner != self.user and self.owner in self.options.users:
+                self.message = f"This display belongs to {self.owner}: capturing it as {self.owner}..."
+                self.user = self.owner
+                self.set_title()
+                self.open_stream()
+                return True
+            detail = "The video stream stopped."
+            if self.no_screen:
+                detail = "The VNC server answers, but there is no screen to capture on the server."
+            elif self.owner is not None:
+                detail = f"The server does not let {self.user} capture this display."
+                if self.owner not in ("", "UNKNOWN", "root", self.user):
+                    detail += (f"\n\nIt belongs to {self.owner}. For compression, choose or add {self.owner} "
+                               "as the user, at the top of the main window.")
+            detail = self.stream.explain() or detail
+            if self.user != self.options.user:
+                detail = f"This display belongs to {self.user}, so I tried to capture it as {self.user}.\n\n{detail}"
+            text = "\n".join(self.notes)
+            # If the tunnel dropped too, "vnc_closed" comes shortly and this error does not count.
+            self.ending = time.monotonic() + 2, VideoError(detail + (f"\n\n{text}" if text else ""))
+            self.message, self.message_until = detail, float("inf")
+        return True
+
+    def paint(self) -> None:
+        with self.lock:
+            frame, self.pending = self.frame, False
+        self.screen = self.pg.display.get_surface()
+        sw, sh = self.screen.get_size()
+        k = min(sw / self.width, sh / self.height)
+        w, h = max(2, round(self.width * k)), max(2, round(self.height * k))
+        x, y = (sw - w) // 2, (sh - h) // 2
+        self.view = (x, y, w, h)
+        if frame is not None:
+            rgb = frame.reformat(width=w, height=h, format="rgb24")
+            plane = rgb.planes[0]
+            image = self.pg.image.frombuffer(memoryview(plane), (w, h), "RGB", plane.line_size)
+            if x or y:
+                self.screen.fill("black")
+            self.screen.blit(image, (x, y))
+        else:
+            self.screen.fill("black")
+        if self.message:
+            self.screen.blit(self.font.render(self.message, True, "white", "black"), (10, 10))
+        self.pg.display.flip()
+
+    # ── mouse and keyboard ──
+    def point(self, pos) -> None:
+        x, y, w, h = self.view
+        px = int((pos[0] - x) * self.width / w)
+        py = int((pos[1] - y) * self.height / h)
+        self.pos = (min(max(px, 0), self.width - 1), min(max(py, 0), self.height - 1))
+        if not self.options.view_only:
+            self.rfb.pointer(*self.pos, self.buttons)
+
+    def on_input(self, e) -> None:
+        pg = self.pg
+        if e.type == pg.KEYDOWN and e.key == pg.K_RETURN and e.mod & pg.KMOD_CTRL and e.mod & pg.KMOD_ALT:
+            self.release_keys()
+            self.full = not self.full
+            self.open_window()
+        elif self.options.view_only:
+            return
+        elif e.type == pg.MOUSEBUTTONDOWN and e.button <= 3:
+            self.buttons |= 1 << (e.button - 1)
+            self.point(e.pos)
+        elif e.type == pg.MOUSEBUTTONUP and e.button <= 3:
+            self.buttons &= ~(1 << (e.button - 1))
+            self.point(e.pos)
+        elif e.type == pg.MOUSEWHEEL:
+            self.wheel(e.y, 8, 16)
+            self.wheel(e.x, 64, 32)
+        elif e.type == pg.KEYDOWN:
+            self.on_key(e)
+        elif e.type == pg.KEYUP:
+            sym = self.down.pop(e.scancode, None)
+            if sym is not None:
+                self.rfb.key(False, sym)
+        elif e.type == pg.TEXTINPUT:
+            self.on_text(e.text)
+        elif e.type == pg.WINDOWFOCUSLOST:
+            self.release_keys()
+        elif e.type == pg.WINDOWFOCUSGAINED:
+            self.send_clipboard()
+
+    def wheel(self, steps: int, positive: int, negative: int) -> None:
+        bit = positive if steps > 0 else negative
+        for _ in range(min(abs(steps), 10)):
+            self.rfb.pointer(*self.pos, self.buttons | bit)
+            self.rfb.pointer(*self.pos, self.buttons)
+
+    def is_shortcut(self, mods: int) -> bool:
+        """Ctrl or Alt pressed, but not AltGr (which Windows sees as Ctrl+Alt)."""
+        pg = self.pg
+        if mods & (pg.KMOD_RALT | pg.KMOD_MODE):
+            return False
+        return bool(mods & (pg.KMOD_CTRL | pg.KMOD_LALT))
+
+    def on_key(self, e) -> None:
+        pg = self.pg
+        sym = SPECIAL_KEYS.get(pg.key.name(e.key))
+        if sym is None and not e.mod & pg.KMOD_NUM:
+            sym = KEYPAD_KEYS.get(pg.key.name(e.key))
+        if sym is None:
+            # Ordinary characters come from TEXTINPUT, already translated by the Windows keyboard
+            # layout. Only shortcuts (Ctrl+C...) are left here.
+            if not self.is_shortcut(e.mod) or not 32 <= e.key < 0x110000:
+                return
+            ch = chr(e.key)
+            sym = keysym_for(ch.upper() if e.mod & pg.KMOD_SHIFT else ch)
+        self.down[e.scancode] = sym
+        self.rfb.key(True, sym)
+
+    def on_text(self, text: str) -> None:
+        if self.is_shortcut(self.pg.key.get_mods()):
+            return
+        for code, sym in list(self.down.items()):
+            if sym in (0xFFE3, 0xFFE4, 0xFFE9):     # Ctrl/Alt that come from AltGr
+                self.rfb.key(False, sym)
+                del self.down[code]
+        for ch in text:
+            self.rfb.key(True, keysym_for(ch))
+            self.rfb.key(False, keysym_for(ch))
+
+    def release_keys(self) -> None:
+        for sym in self.down.values():
+            self.rfb.key(False, sym)
+        self.down.clear()
+
+    def send_clipboard(self) -> None:
+        try:
+            text = self.pg.scrap.get_text()
+        except self.pg.error:
+            return
+        if text and text.replace("\r\n", "\n") != self.last_clip:
+            self.last_clip = text.replace("\r\n", "\n")
+            self.rfb.clipboard(text)
+
+
+# pygame key names -> X11 codes used by VNC
+SPECIAL_KEYS = {
+    "backspace": 0xFF08, "tab": 0xFF09, "return": 0xFF0D, "escape": 0xFF1B,
+    "pause": 0xFF13, "print screen": 0xFF61, "insert": 0xFF63,
+    "delete": 0xFFFF, "home": 0xFF50, "end": 0xFF57, "page up": 0xFF55,
+    "page down": 0xFF56, "left": 0xFF51, "up": 0xFF52, "right": 0xFF53,
+    "down": 0xFF54, "menu": 0xFF67, "enter": 0xFF8D,
+    "left shift": 0xFFE1, "right shift": 0xFFE2,
+    "left ctrl": 0xFFE3, "right ctrl": 0xFFE4, "left alt": 0xFFE9,
+    **{f"f{n}": 0xFFBD + n for n in range(1, 13)},
+}
+# Keypad with Num Lock off
+KEYPAD_KEYS = {
+    "[7]": 0xFF95, "[4]": 0xFF96, "[8]": 0xFF97, "[6]": 0xFF98, "[2]": 0xFF99,
+    "[9]": 0xFF9A, "[3]": 0xFF9B, "[1]": 0xFF9C, "[5]": 0xFF9D, "[0]": 0xFF9E,
+    "[.]": 0xFF9F,
+}

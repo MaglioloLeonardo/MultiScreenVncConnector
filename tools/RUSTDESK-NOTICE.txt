@@ -1,0 +1,11 @@
+This program contains an unmodified copy of RustDesk 1.5.5 for Windows (Purslane), distributed
+under the GNU AGPL v3 licence: see RUSTDESK-LICENCE.txt.
+
+RustDesk is a separate program: it is only started, and its authors have nothing to do with
+VNC Tunnel Manager.
+
+Official program:  https://github.com/rustdesk/rustdesk/releases/tag/1.5.5
+Source code:       https://github.com/rustdesk/rustdesk/tree/1.5.5
+                   https://github.com/rustdesk/hbb_common/tree/4aa4ed2651
+Original file:     rustdesk-1.5.5-x86_64.exe
+SHA-256:           24102101febd3cecd44a31b015c36221bb21bd5369a580435252b43353888cd9
