@@ -1,9 +1,14 @@
-# The passwords, and the exe that contains them
+# The server's address and passwords
+connection.json
 server_passwords.py
+
+# The programs: they are in the releases
 /VNC Tunnel Manager*.exe
+/vnc-tunnel-manager
 
 __pycache__/
 *.pyc
 build/
 dist/
 *.spec
+!/linux/program.spec

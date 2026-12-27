@@ -182,6 +182,7 @@ class FakeRustDeskPeer:
 
     def _forward(self, sock: socket.socket, target: tuple[str, int]) -> None:
         with socket.create_connection(target, 5) as out:
+            out.settimeout(None)            # the 5 seconds are only for connecting
             def copy(src: socket.socket, dst: socket.socket) -> None:
                 try:
                     while chunk := src.recv(65536):

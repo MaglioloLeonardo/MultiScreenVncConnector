@@ -493,6 +493,8 @@ class _Connection:
         if reset:
             fmt = "hh" if sys.platform == "win32" else "ii"
             self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack(fmt, 1, 0))
+            if sys.platform != "win32":         # there a socket somebody is reading stays open
+                self.sock.shutdown(socket.SHUT_RD)
             self.sock.close()
         else:
             _close(self.sock)

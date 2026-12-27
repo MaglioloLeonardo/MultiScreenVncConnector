@@ -1,17 +1,16 @@
 """VNC Tunnel Manager
 
 Opens SSH tunnels to the server with plink (PuTTY) and shows its displays through them, either as a
-video compressed by the server's graphics card (compression on) or with TightVNC Viewer (off). If
-the server does not answer directly it gets there through RustDesk. At startup it checks that the
-programs it needs are there, and offers to install what is missing.
+video compressed by the server's graphics card (compression on) or as VNC images (off): with TightVNC
+Viewer on Windows, in the window of the video on Linux. If the server does not answer directly it gets
+there through RustDesk. At startup it checks that the programs it needs are there.
 
-It only uses Python's standard library (3.9 or later, with Tkinter). Compression also needs PyAV and
-pygame-ce, which are already inside the .exe.
+It only uses Python's standard library (3.9 or later, with Tkinter). The window of the video also needs
+PyAV and pygame-ce, which are already inside the program in a single file.
 """
 from __future__ import annotations
 
 import base64
-import ctypes
 import hashlib
 import importlib.util
 import json
@@ -28,31 +27,20 @@ import time
 import tkinter as tk
 import traceback
 import webbrowser
-import winreg
-import zipfile
 from collections import deque
-from ctypes import wintypes
 from dataclasses import dataclass
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
+if sys.platform == "win32":
+    import system_windows as system
+else:
+    import system_linux as system
+from drawing import icon_parts, make_dot, make_icon, make_switch
+
 # ───────────────────────── Connection ─────────────────────────
-# Same values as the original program. The passwords are in server_passwords.py, which git ignores.
-try:
-    from server_passwords import RUSTDESK_PASS, SSH_PASS
-except ImportError:
-    SSH_PASS = RUSTDESK_PASS = ""
-REMOTE_HOST = "server.example.com"
-SSH_PORT = 22022
-SSH_USER = "anna"
-SSH_USERS = (SSH_USER, "bob")       # the names suggested; others can be added in the window
 TVNVIEWER = r"C:\Program Files\TightVNC\tvnviewer.exe"
 DISPLAYS = [101, 102, 103, 104, 105]
-
-# Going through RustDesk, used only when the server does not answer directly.
-RUSTDESK_ID = "123456789"                 # without spaces; empty not to use RustDesk
-# Where the SSH service may answer, as seen from the server itself: tried in order.
-RUSTDESK_TARGETS = (("127.0.0.1", 22), ("127.0.0.1", SSH_PORT), (REMOTE_HOST, SSH_PORT))
 # Local port of the tunnel to the server's SSH that the user may already have opened in RustDesk.
 RUSTDESK_MANUAL_PORT = 2222
 
@@ -62,25 +50,112 @@ def port_for(disp: int) -> int:
     return 6000 + (disp - 100)
 
 
+# No spaces, "@" or leading dash: these go on plink's command line.
+USER_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}")
+HOST_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9.:-]{0,252}")
+
+
+@dataclass
+class Server:
+    """How to reach the server. It is private, so it is not written in this program, which reads it once
+    from a JSON file (see connection.example.json) and then remembers it in the settings."""
+    host: str = ""                  # empty: the file has not been read yet
+    ssh_port: int = 22
+    users: tuple[str, ...] = ()     # the names suggested, the usual one first; others can be added in the window
+    password: str = ""              # of SSH. Its first 8 characters are the password of the displays (VNC)
+    rustdesk_id: str = ""           # without spaces; empty not to use RustDesk
+    rustdesk_password: str = ""     # not the SSH one
+
+    # The two passwords, and whose they are for `system.encrypt`: a user cannot have these names.
+    SECRETS = (("password", "the server"), ("rustdesk_password", "RustDesk on the server"))
+
+    def targets(self) -> tuple[tuple[str, int], ...]:
+        """Where the SSH service may answer through RustDesk, as seen from the server: tried in order."""
+        return ("127.0.0.1", 22), ("127.0.0.1", self.ssh_port), (self.host, self.ssh_port)
+
+    @classmethod
+    def checked(cls, data) -> "Server":
+        """Raises ValueError, with an explanation for the user, if something is missing or wrong."""
+        if not isinstance(data, dict):
+            raise ValueError("This is not the file with the server's data.")
+
+        def text(key: str) -> str:
+            value = data.get(key, "")
+            return str(value) if isinstance(value, (str, int)) and not re.search(r"[\0-\x1f]", str(value)) else ""
+
+        host, port, number = text("host").strip(), text("ssh_port").strip(), "".join(text("rustdesk_id").split())
+        users = data.get("users")
+        users = tuple(users) if isinstance(users, list) else ()
+        wrong = [key for key, right in (
+            ("host", HOST_NAME.fullmatch(host)),
+            ("ssh_port", re.fullmatch(r"[0-9]{1,5}", port) and 0 < int(port) < 65536),
+            ("users", users and all(isinstance(name, str) and USER_NAME.fullmatch(name) for name in users)),
+            ("password", text("password")),
+            ("rustdesk_id", not data.get("rustdesk_id") or re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.:@-]*", number)),
+            ("rustdesk_password", text("rustdesk_password") or not number)) if not right]
+        if not host and not text("password"):
+            raise ValueError("This is not the file with the server's data.")
+        if wrong:
+            raise ValueError(f"In the file with the server's data, this is missing or wrong: {', '.join(wrong)}.")
+        return cls(host, int(port), users, text("password"), number, text("rustdesk_password"))
+
+    @classmethod
+    def read(cls, path: str | Path) -> "Server":
+        """The content of the JSON file. Raises ValueError as `checked` does."""
+        try:
+            data = json.loads(Path(path).read_text(encoding="utf-8-sig"))      # Notepad may add a mark at the start
+        except OSError as exc:
+            raise ValueError(f"The file cannot be read: {exc}") from exc
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"The file is damaged: there is a mistake in line {exc.lineno}.") from exc
+        except ValueError as exc:
+            raise ValueError("This is not the file with the server's data.") from exc
+        return cls.checked(data)
+
+    def take(self, other: "Server") -> None:
+        vars(self).update(vars(other))
+
+    def to_save(self) -> dict:
+        """What to write in the settings: like the file, but with the passwords encrypted."""
+        data = dict(vars(self), users=list(self.users))
+        for key, whose in self.SECRETS:
+            data[key] = system.encrypt(whose, data[key]) if data[key] else ""
+        return data
+
+    def recall(self, saved: dict) -> bool:
+        """Take the data from the settings. False if it is not there, or cannot be read any more."""
+        try:
+            passwords = {key: system.decrypt(whose, saved[key]) for key, whose in self.SECRETS if saved[key]}
+            self.take(self.checked({**saved, **passwords}))
+        except (KeyError, TypeError, ValueError, OSError):
+            return False
+        return True
+
+
+SERVER = Server()
+
+
 # ───────────────────────── Settings ─────────────────────────
 APP_NAME = "VNC Tunnel Manager"
 APP_DIR = Path(getattr(sys, "_MEIPASS", None) or Path(__file__).resolve().parent)
-CONFIG_DIR = Path(os.environ.get("APPDATA") or Path.home()) / "VncTunnelManager"
-DATA_DIR = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "VncTunnelManager"
-RUSTDESK_DIR = Path(os.environ.get("APPDATA") or Path.home()) / "RustDesk"
+TOOLS_DIR = APP_DIR / system.TOOLS          # plink and RustDesk
+CONFIG_DIR, DATA_DIR = system.CONFIG_DIR, system.DATA_DIR
+RUSTDESK_DIR = system.RUSTDESK_DIR
 RUSTDESK_VERSION = "1.5.5"
+# The file with the server's data is also looked for next to the program, under this name.
+CONNECTION_FILE = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().with_name(
+    "connection.json")
 
 CONNECT_TIMEOUT = 40                      # seconds to open a tunnel
 RETRY_DELAYS = (2, 5, 10, 20, 30)         # waits between one attempt and the next
-CREATE_NO_WINDOW = 0x08000000
-SW_HIDE, SW_SHOW, SW_RESTORE = 0, 5, 9
 
 
 class Settings:
-    """What the user chose, saved at every change. A program cannot write inside its own .exe, so it
-    is kept in a file of the Windows account: a new version of the program finds it there too."""
+    """What the user chose, saved at every change. A program cannot write inside its own file, so it
+    is kept in another of the user's account: a new version of the program finds it there too."""
 
     DEFAULTS = {
+        "server": {},           # how to reach it, with its passwords encrypted (see `Server`)
         "host_keys": {},        # "host:port" -> accepted fingerprint
         "plink_path": "",
         "viewer_path": "",
@@ -92,8 +167,8 @@ class Settings:
         "names": {},            # "101" -> name chosen by the user
         "compression": {},      # "101" -> False where the user turned it off
         "user": "",             # the user name on the server; empty until it is asked
-        "users": [],            # names added to SSH_USERS
-        "passwords": {},        # user name -> its password, if not the usual one (see `encrypt`)
+        "users": [],            # names added to the server's
+        "passwords": {},        # user name -> its password, if not the usual one (see `system.encrypt`)
         "window": {},           # place of the window, and whether it shows the log
     }
 
@@ -121,7 +196,9 @@ class Settings:
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self.path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(self.data, indent=2, ensure_ascii=False), encoding="utf-8")
+            # On Linux only this account can read it: there may be passwords inside.
+            with open(tmp, "w", encoding="utf-8", opener=lambda path, flags: os.open(path, flags, 0o600)) as file:
+                file.write(json.dumps(self.data, indent=2, ensure_ascii=False))
             os.replace(tmp, self.path)
             self.problem = ""
         except OSError as exc:
@@ -129,7 +206,7 @@ class Settings:
 
     def users(self) -> list[str]:
         added = [name for name in self["users"] if isinstance(name, str) and USER_NAME.fullmatch(name)]
-        return list(dict.fromkeys((*SSH_USERS, *added)))
+        return list(dict.fromkeys((*SERVER.users, *added)))
 
     def user(self) -> str:
         """The chosen user name. Empty if it has not been asked yet."""
@@ -138,255 +215,13 @@ class Settings:
     def password(self, user: str) -> str:
         """The usual password, unless this user has been given another."""
         try:
-            return decrypt(self["passwords"][user])
+            return system.decrypt(user, self["passwords"][user])
         except (KeyError, TypeError, ValueError, OSError):
-            return SSH_PASS
+            return SERVER.password
 
     def login(self) -> tuple[str, str]:
-        user = self.user() or SSH_USER
+        user = self.user() or next(iter(self.users()), "")
         return user, self.password(user)
-
-
-# No spaces, "@" or leading dash: the name goes on plink's command line.
-USER_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}")
-
-
-# ───────────────────────── Windows functions ─────────────────────────
-_kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-_iphlpapi = ctypes.WinDLL("iphlpapi")
-_version = ctypes.WinDLL("version")
-_user32 = ctypes.WinDLL("user32", use_last_error=True)
-_crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
-
-_kernel32.OpenProcess.restype = wintypes.HANDLE
-_kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
-_kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
-_kernel32.TerminateProcess.argtypes = (wintypes.HANDLE, wintypes.UINT)
-_kernel32.QueryFullProcessImageNameW.argtypes = (
-    wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD))
-_kernel32.CreateMutexW.restype = wintypes.HANDLE
-_kernel32.CreateMutexW.argtypes = (ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR)
-_kernel32.CreateJobObjectW.restype = wintypes.HANDLE
-_kernel32.CreateJobObjectW.argtypes = (ctypes.c_void_p, wintypes.LPCWSTR)
-_kernel32.SetInformationJobObject.argtypes = (
-    wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD)
-_kernel32.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
-_user32.FindWindowW.restype = wintypes.HWND
-_user32.FindWindowW.argtypes = (wintypes.LPCWSTR, wintypes.LPCWSTR)
-_user32.GetWindowThreadProcessId.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
-_user32.IsWindowVisible.argtypes = (wintypes.HWND,)
-_user32.IsIconic.argtypes = (wintypes.HWND,)
-_user32.ShowWindowAsync.argtypes = (wintypes.HWND, ctypes.c_int)     # does not wait for the other program
-_user32.GetClassNameW.argtypes = (wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
-_user32.GetWindowTextW.argtypes = (wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
-_user32.SendMessageTimeoutW.argtypes = (
-    wintypes.HWND, wintypes.UINT, ctypes.c_void_p, wintypes.LPCWSTR, wintypes.UINT, wintypes.UINT,
-    ctypes.c_void_p)
-_user32.SetForegroundWindow.argtypes = (wintypes.HWND,)
-_WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-_user32.EnumWindows.argtypes = (_WNDENUMPROC, wintypes.LPARAM)
-
-
-class _Placement(ctypes.Structure):
-    _fields_ = [("length", wintypes.UINT), ("flags", wintypes.UINT), ("showCmd", wintypes.UINT),
-                ("minimized", wintypes.POINT), ("maximized", wintypes.POINT), ("normal", wintypes.RECT)]
-
-
-_user32.GetWindowPlacement.argtypes = (wintypes.HWND, ctypes.POINTER(_Placement))
-_user32.SetWindowPlacement.argtypes = (wintypes.HWND, ctypes.POINTER(_Placement))
-
-class _TcpRow(ctypes.Structure):
-    _fields_ = [(n, wintypes.DWORD) for n in
-                ("state", "local_addr", "local_port", "remote_addr", "remote_port", "pid")]
-
-
-def listening_ports() -> dict[int, int]:
-    """TCP ports (IPv4) listening on this PC: port -> PID of the program."""
-    size = wintypes.DWORD(0)
-    AF_INET, TABLE_OWNER_PID_LISTENER, TOO_SMALL = 2, 3, 122
-    _iphlpapi.GetExtendedTcpTable(None, ctypes.byref(size), False, AF_INET,
-                                  TABLE_OWNER_PID_LISTENER, 0)
-    for _ in range(5):          # the table can grow between one call and the next
-        buf = ctypes.create_string_buffer(size.value + 1024)
-        size = wintypes.DWORD(len(buf))
-        rc = _iphlpapi.GetExtendedTcpTable(buf, ctypes.byref(size), False, AF_INET,
-                                           TABLE_OWNER_PID_LISTENER, 0)
-        if rc == 0:
-            count = wintypes.DWORD.from_buffer(buf).value
-            rows = (_TcpRow * count).from_buffer(buf, ctypes.sizeof(wintypes.DWORD))
-            return {socket.ntohs(r.local_port & 0xFFFF): r.pid for r in rows}
-        if rc != TOO_SMALL:
-            break
-    return {}
-
-
-def process_path(pid: int) -> str:
-    """Path of the program with that PID, or an empty string if it cannot be read."""
-    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-    handle = _kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
-    if not handle:
-        return ""
-    try:
-        buf = ctypes.create_unicode_buffer(32768)
-        size = wintypes.DWORD(len(buf))
-        ok = _kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size))
-        return buf.value if ok else ""
-    finally:
-        _kernel32.CloseHandle(handle)
-
-
-def terminate_pid(pid: int) -> bool:
-    PROCESS_TERMINATE = 0x0001
-    handle = _kernel32.OpenProcess(PROCESS_TERMINATE, False, pid)
-    if not handle:
-        return False
-    try:
-        return bool(_kernel32.TerminateProcess(handle, 1))
-    finally:
-        _kernel32.CloseHandle(handle)
-
-
-def file_version(path: str) -> tuple[int, ...]:
-    """Version written in the executable, such as (0, 85, 0, 0). Empty if missing."""
-    size = _version.GetFileVersionInfoSizeW(str(path), None)
-    if not size:
-        return ()
-    buf = ctypes.create_string_buffer(size)
-    if not _version.GetFileVersionInfoW(str(path), 0, size, buf):
-        return ()
-    ptr, length = ctypes.c_void_p(), wintypes.UINT()
-    if not _version.VerQueryValueW(buf, "\\", ctypes.byref(ptr), ctypes.byref(length)):
-        return ()
-    info = ctypes.cast(ptr, ctypes.POINTER(wintypes.DWORD * 13)).contents
-    return (info[2] >> 16, info[2] & 0xFFFF, info[3] >> 16, info[3] & 0xFFFF)
-
-
-class ChildJob:
-    """Ties processes to this one: if this program dies, they die too.
-
-    Without it, after a crash the tunnels would stay open and nobody could close them from the
-    window any more.
-    """
-
-    def __init__(self):
-        class Basic(ctypes.Structure):
-            _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64),
-                        ("PerJobUserTimeLimit", ctypes.c_int64),
-                        ("LimitFlags", wintypes.DWORD),
-                        ("MinimumWorkingSetSize", ctypes.c_size_t),
-                        ("MaximumWorkingSetSize", ctypes.c_size_t),
-                        ("ActiveProcessLimit", wintypes.DWORD),
-                        ("Affinity", ctypes.c_size_t),
-                        ("PriorityClass", wintypes.DWORD),
-                        ("SchedulingClass", wintypes.DWORD)]
-
-        class Extended(ctypes.Structure):
-            _fields_ = [("Basic", Basic),
-                        ("IoInfo", ctypes.c_uint64 * 6),
-                        ("ProcessMemoryLimit", ctypes.c_size_t),
-                        ("JobMemoryLimit", ctypes.c_size_t),
-                        ("PeakProcessMemoryUsed", ctypes.c_size_t),
-                        ("PeakJobMemoryUsed", ctypes.c_size_t)]
-
-        KILL_ON_JOB_CLOSE, EXTENDED_LIMIT_INFORMATION = 0x2000, 9
-        # What those processes start stays out: closing the program must not close the browser
-        # RustDesk opened to sign in.
-        SILENT_BREAKAWAY_OK = 0x1000
-        self._handle = _kernel32.CreateJobObjectW(None, None)
-        if self._handle:
-            info = Extended()
-            info.Basic.LimitFlags = KILL_ON_JOB_CLOSE | SILENT_BREAKAWAY_OK
-            _kernel32.SetInformationJobObject(self._handle, EXTENDED_LIMIT_INFORMATION,
-                                              ctypes.byref(info), ctypes.sizeof(info))
-
-    def add(self, proc: subprocess.Popen) -> None:
-        if self._handle:
-            _kernel32.AssignProcessToJobObject(self._handle, int(proc._handle))
-
-
-class _Blob(ctypes.Structure):
-    _fields_ = [("size", wintypes.DWORD), ("data", ctypes.c_void_p)]
-
-
-_kernel32.LocalFree.argtypes = (ctypes.c_void_p,)
-
-
-def _protect(function, data: bytes) -> bytes:
-    buffer, result = ctypes.create_string_buffer(data, len(data)), _Blob()
-    source = _Blob(len(data), ctypes.cast(buffer, ctypes.c_void_p))
-    CRYPTPROTECT_UI_FORBIDDEN = 0x1
-    if not function(ctypes.byref(source), None, None, None, None, CRYPTPROTECT_UI_FORBIDDEN,
-                    ctypes.byref(result)):
-        raise ctypes.WinError(ctypes.get_last_error())
-    try:
-        return ctypes.string_at(result.data, result.size)
-    finally:
-        _kernel32.LocalFree(result.data)
-
-
-def encrypt(text: str) -> str:
-    """Windows encrypts it so that only this account, on this PC, can read it again."""
-    return base64.b64encode(_protect(_crypt32.CryptProtectData, text.encode())).decode()
-
-
-def decrypt(text: str) -> str:
-    return _protect(_crypt32.CryptUnprotectData, base64.b64decode(text)).decode()
-
-
-def windows_of(pid: int) -> list[tuple[int, str, str]]:
-    """Windows of a process, hidden ones too: (window, class, title)."""
-    found = []
-
-    @_WNDENUMPROC
-    def visit(hwnd, _):
-        owner = wintypes.DWORD()
-        _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
-        if owner.value == pid:
-            kind, title = ctypes.create_unicode_buffer(128), ctypes.create_unicode_buffer(256)
-            _user32.GetClassNameW(hwnd, kind, 128)
-            _user32.GetWindowTextW(hwnd, title, 256)
-            found.append((hwnd, kind.value, title.value))
-        return True
-
-    _user32.EnumWindows(visit, 0)
-    return found
-
-
-def set_window_title(hwnd, title: str) -> None:
-    WM_SETTEXT, SMTO_ABORTIFHUNG = 0x000C, 0x0002
-    _user32.SendMessageTimeoutW(hwnd, WM_SETTEXT, None, title, SMTO_ABORTIFHUNG, 200, None)
-
-
-def focus_window_of(pid: int) -> bool:
-    """Bring the window of a process to the front. False if it does not have one yet."""
-    for hwnd, _, _ in windows_of(pid):
-        if _user32.IsWindowVisible(hwnd):
-            focus_window(hwnd)
-            return True
-    return False
-
-
-def focus_window(hwnd) -> None:
-    if _user32.IsIconic(hwnd):
-        _user32.ShowWindowAsync(hwnd, SW_RESTORE)
-    _user32.SetForegroundWindow(hwnd)
-
-
-def window_place(pid: int) -> tuple | None:
-    """Class, position and size of the window of a process, to give them to another one later."""
-    for hwnd, kind, _ in windows_of(pid):
-        place = _Placement(ctypes.sizeof(_Placement))
-        if _user32.IsWindowVisible(hwnd) and _user32.GetWindowPlacement(hwnd, ctypes.byref(place)):
-            return kind, place
-    return None
-
-
-def set_window_place(pid: int, kind: str, place: _Placement) -> bool:
-    """Move the window of a process there. False if it does not have that window yet."""
-    for hwnd, found, _ in windows_of(pid):
-        if found == kind and _user32.IsWindowVisible(hwnd):
-            return bool(_user32.SetWindowPlacement(hwnd, ctypes.byref(place)))
-    return False
 
 
 # ───────────────────────── Required programs ─────────────────────────
@@ -403,7 +238,7 @@ class Tool:
 
 
 PLINK = Tool(
-    key="plink_path", exe="plink.exe", title="PuTTY (plink)",
+    key="plink_path", exe=f"plink{system.EXE}", title="PuTTY (plink)",
     purpose="Opens the encrypted tunnel to the server.",
     folder="PuTTY", default="",
     winget=("--id", "PuTTY.PuTTY", "--scope", "user"),      # without asking for an administrator
@@ -420,41 +255,19 @@ VIEWER = Tool(
     site="https://www.tightvnc.com/download/")
 
 RUSTDESK = Tool(                # inside this program: see `rustdesk_program`
-    key="", exe="rustdesk.exe", title="RustDesk",
+    key="", exe=f"rustdesk{system.EXE}", title="RustDesk",
     purpose="Reaches the server when it does not answer directly.",
     folder="RustDesk", default="",
     winget=("--id", "RustDesk.RustDesk"),
     site="https://rustdesk.com/")
 
-TOOLS = (PLINK, VIEWER, RUSTDESK)
+# TightVNC Viewer is only for Windows. On Linux our own window shows the displays without compression too.
+TIGHTVNC = sys.platform == "win32"
+TOOLS = (PLINK, VIEWER, RUSTDESK) if TIGHTVNC else (PLINK, RUSTDESK)
 
 
 def missing_tools(settings: Settings) -> list[Tool]:
-    return [tool for tool in TOOLS if (tool is not RUSTDESK or RUSTDESK_ID) and not find_tool(tool, settings)]
-
-
-def _registry_value(root, key: str, name: str) -> str:
-    try:
-        with winreg.OpenKey(root, key) as handle:
-            value, _ = winreg.QueryValueEx(handle, name)
-            return os.path.expandvars(value) if isinstance(value, str) else ""
-    except OSError:
-        return ""
-
-
-def _search_folders() -> list[str]:
-    """Folders in PATH, read again from the registry.
-
-    The PATH received at startup does not change when a program is installed: without reading it
-    again, everything would have to be closed and opened after each installation.
-    """
-    machine = _registry_value(
-        winreg.HKEY_LOCAL_MACHINE,
-        r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment", "Path")
-    user = _registry_value(winreg.HKEY_CURRENT_USER, "Environment", "Path")
-    links = os.path.join(os.environ.get("LOCALAPPDATA", ""), r"Microsoft\WinGet\Links")
-    folders = f"{os.environ.get('PATH', '')};{machine};{user};{links}".split(";")
-    return [f.strip().strip('"') for f in folders if os.path.isabs(f.strip().strip('"'))]
+    return [tool for tool in TOOLS if (tool is not RUSTDESK or SERVER.rustdesk_id) and not find_tool(tool, settings)]
 
 
 def find_tool(tool: Tool, settings: Settings) -> str:
@@ -467,25 +280,15 @@ def find_tool(tool: Tool, settings: Settings) -> str:
     if tool.default and os.path.isfile(tool.default):
         return tool.default
 
-    candidates = [str(APP_DIR / "tools" / tool.exe)]
-    for root in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
-        candidates.append(_registry_value(
-            root, rf"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{tool.exe}", ""))
-    for var in ("ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"):
-        if os.environ.get(var):
-            candidates.append(os.path.join(os.environ[var], tool.folder, tool.exe))
-    candidates += [os.path.join(folder, tool.exe) for folder in _search_folders()]
-    packages = Path(os.environ.get("LOCALAPPDATA", "")) / "Microsoft/WinGet/Packages"
-    candidates += map(str, packages.glob(f"{tool.winget[1]}_*/**/{tool.exe}"))
-
-    found = [c.strip('"') for c in dict.fromkeys(candidates) if c and os.path.isfile(c.strip('"'))]
+    candidates = [str(TOOLS_DIR / tool.exe), *system.tool_places(tool)]
+    found = [path for path in dict.fromkeys(candidates) if path and os.path.isfile(path)]
     # Among several copies the newest wins: old versions of plink cannot talk to up-to-date
     # servers.
-    return max(found, key=file_version, default="")
+    return max(found, key=system.file_version, default="")
 
 
 def version_text(path: str) -> str:
-    version = file_version(path)
+    version = system.file_version(path)
     while len(version) > 2 and version[-1] == 0:
         version = version[:-1]
     return ".".join(map(str, version))
@@ -512,40 +315,11 @@ class Failure:
 
 
 def host_id() -> str:
-    return f"{REMOTE_HOST}:{SSH_PORT}"
+    return f"{SERVER.host}:{SERVER.ssh_port}"
 
 
-PUTTY_SESSIONS = r"Software\SimonTatham\PuTTY\Sessions"
 PUTTY_SESSION = "VncTunnelManager"
 KEEPALIVE_SECONDS = 30
-
-
-def prepare_putty_session() -> bool:
-    """Create the PuTTY session that makes plink check the line regularly.
-
-    Without those messages plink does not notice a dead line (Wi-Fi gone, PC back from sleep) and
-    the tunnel looks open forever. They cannot be asked for on the command line: they only exist as
-    a session setting. It starts from the user's default settings, which plink would use anyway.
-    """
-    values = {}
-    try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, rf"{PUTTY_SESSIONS}\Default%20Settings") as key:
-            for i in range(winreg.QueryInfoKey(key)[1]):
-                name, value, kind = winreg.EnumValue(key, i)
-                values[name] = (kind, value)
-    except OSError:
-        pass
-    values.pop("HostName", None)        # the server is given on the command line
-    values["PingInterval"] = (winreg.REG_DWORD, 0)
-    values["PingIntervalSecs"] = (winreg.REG_DWORD, KEEPALIVE_SECONDS)
-    try:
-        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, rf"{PUTTY_SESSIONS}\{PUTTY_SESSION}") as key:
-            for name, (kind, value) in values.items():
-                winreg.SetValueEx(key, name, 0, kind, value)
-    except OSError:
-        return False
-    return True
-
 
 PORT_BUSY = Failure("port", "The port on this PC is taken by another program.")
 
@@ -559,10 +333,11 @@ FAILURES = (
      r"Too many authentication failures",
      Failure("auth", "The server refused the user name or the password.")),
     (r"Address already in use", PORT_BUSY),
-    (r"Host does not exist|Host not found|getaddrinfo|gethostbyname",
-     Failure("dns", f"{REMOTE_HOST} cannot be found. Check your Internet connection.", True)),
+    (r"Host does not exist|Host not found|getaddrinfo|gethostbyname|in name resolution|"
+     r"Name or service not known|associated with hostname|hostname not supported",
+     Failure("dns", "The server's address cannot be found. Check your Internet connection.", True)),
     (r"Connection refused",
-     Failure("refused", f"The server refuses port {SSH_PORT}: its SSH service may be off.", True)),
+     Failure("refused", "The server refuses the connection: its SSH service may be off.", True)),
     (r"timed out",
      Failure("timeout", "The server does not answer: it may be off or unreachable.", True)),
     (r"unreachable|Network is down|No route to host|Host is down|Cannot assign requested address",
@@ -570,7 +345,7 @@ FAILURES = (
     (r"connection abort|dropped connection on reset",
      Failure("dropped", "The connection dropped: this PC's network or the server stopped answering.",
              True)),
-    (r"unexpectedly closed|reset by peer|Remote side|Disconnected",
+    (r"unexpectedly closed|reset by peer|Remote side|Disconnected|Broken pipe",
      Failure("dropped", "The server closed the connection.", True)),
     (r"Couldn't agree|no common",
      Failure("crypto", "This version of plink is too old for the server: update PuTTY.")),
@@ -653,33 +428,28 @@ def write_forwards(text: str, forwards: list[tuple[int, str, int]]) -> str:
 
 def rustdesk_source() -> str:
     """Where RustDesk would be taken from: this program's copy, unpacked or not, or an installed one."""
-    installed = os.path.join(os.environ.get("ProgramFiles", ""), "RustDesk", "rustdesk.exe")
-    name = f"rustdesk-{RUSTDESK_VERSION}"
-    places = (str(APP_DIR / "tools" / f"{name}.zip"), str(DATA_DIR / name / "rustdesk.exe"), installed)
+    places = (str(TOOLS_DIR / system.RUSTDESK_ARCHIVE.format(RUSTDESK_VERSION)),
+              str(DATA_DIR / f"rustdesk-{RUSTDESK_VERSION}" / RUSTDESK.exe), system.RUSTDESK_INSTALLED)
     return next(filter(os.path.isfile, places), "")
 
 
 def rustdesk_program() -> str:
-    """rustdesk.exe ready to run, unpacked the first time. Empty if it is missing."""
+    """RustDesk ready to run, unpacked the first time. Empty if it is missing."""
     folder = DATA_DIR / f"rustdesk-{RUSTDESK_VERSION}"
-    archive = APP_DIR / "tools" / f"rustdesk-{RUSTDESK_VERSION}.zip"
+    archive = TOOLS_DIR / system.RUSTDESK_ARCHIVE.format(RUSTDESK_VERSION)
 
     def complete() -> bool:
         """The antivirus may have removed a single file: then everything is unpacked again."""
-        if not archive.is_file():
-            return (folder / "rustdesk.exe").is_file()
-        with zipfile.ZipFile(archive) as files:
-            return all(entry.is_dir() or (path := folder / entry.filename).is_file()
-                       and path.stat().st_size == entry.file_size for entry in files.infolist())
+        return (folder / RUSTDESK.exe).is_file() and (
+            not archive.is_file() or system.rustdesk_complete(archive, folder))
 
-    if not complete() and archive.is_file():
+    if archive.is_file() and not complete():
         DATA_DIR.mkdir(parents=True, exist_ok=True)
         for old in DATA_DIR.glob("rustdesk-*"):     # other versions, or an unpacking cut short
             shutil.rmtree(old, ignore_errors=True)
-        fresh = tempfile.mkdtemp(prefix="rustdesk-", dir=DATA_DIR)
+        fresh = Path(tempfile.mkdtemp(prefix="rustdesk-", dir=DATA_DIR))
         try:
-            with zipfile.ZipFile(archive) as files:
-                files.extractall(fresh)
+            system.unpack_rustdesk(archive, fresh)
             for _ in range(20):             # the antivirus may hold files that were just written
                 try:
                     os.rename(fresh, folder)
@@ -689,9 +459,8 @@ def rustdesk_program() -> str:
         finally:
             shutil.rmtree(fresh, ignore_errors=True)
     if complete():
-        return str(folder / "rustdesk.exe")
-    installed = os.path.join(os.environ.get("ProgramFiles", ""), "RustDesk", "rustdesk.exe")
-    return installed if os.path.isfile(installed) else ""
+        return str(folder / RUSTDESK.exe)
+    return system.RUSTDESK_INSTALLED if os.path.isfile(system.RUSTDESK_INSTALLED) else ""
 
 
 class RustDesk:
@@ -701,24 +470,25 @@ class RustDesk:
     to, then `--port-forward` opens them. Started this way it does not let anyone control this PC.
     Without arguments it would, so that never happens here.
     """
-    MAIN_WINDOW, TUNNEL_WINDOW = "FLUTTER_RUNNER_WIN32_WINDOW", "RustdeskMultiWindow"
+    MAIN_WINDOW, TUNNEL_WINDOW = system.RUSTDESK_MAIN, system.RUSTDESK_TUNNEL
     LOGIN_PAGE = "3"                    # the address book: until you sign in it is just a Login button
     PORTS = range(46001, 46100)         # our own local ports, easy to recognise in the saved file
     START_TIMEOUT = 40
 
-    def __init__(self, job: "ChildJob"):
+    def __init__(self, job: "system.ChildJob"):
         self.job = job
         self.proc: subprocess.Popen | None = None
-        self.ports: list[int] = []      # one local port for each entry of RUSTDESK_TARGETS
+        self.signing: subprocess.Popen | None = None    # on Linux, the copy open to sign in
+        self.ports: list[int] = []      # one local port for each of the server's targets
         self.shown = ""                 # the window the user must be able to see, if any
-        self.log_mark: dict[Path, int] = {}
+        self.log_mark: dict[tuple[Path, int], int] = {}
         self._put_back()                # in case the program was killed last time
 
     # ── RustDesk's files ──
     @staticmethod
     def _config(name: str) -> str:
         try:
-            return (RUSTDESK_DIR / "config" / name).read_text(encoding="utf-8")
+            return (RUSTDESK_DIR / system.RUSTDESK_CONFIG / name).read_text(encoding="utf-8")
         except (OSError, ValueError):
             return ""
 
@@ -726,16 +496,16 @@ class RustDesk:
         """The ID to call. If this PC uses a private RustDesk server, ask for the public one."""
         private = re.search(r"""(?m)^custom-rendezvous-server\s*=\s*["'][^"']""",
                             self._config("RustDesk2.toml"))
-        return f"{RUSTDESK_ID}@public" if private else RUSTDESK_ID
+        return f"{SERVER.rustdesk_id}@public" if private else SERVER.rustdesk_id
 
     def _peer_file(self) -> Path:
         name = self.peer()
         if re.search(r'[<>:/\\|?*]', name):
             name = "base64_" + base64.b64encode(name.encode()).decode()
-        return RUSTDESK_DIR / "config" / "peers" / f"{name}.toml"
+        return RUSTDESK_DIR / system.RUSTDESK_CONFIG / "peers" / f"{name}.toml"
 
     def _save_forwards(self, name: str, change) -> None:
-        path = RUSTDESK_DIR / "config" / "peers" / name
+        path = RUSTDESK_DIR / system.RUSTDESK_CONFIG / "peers" / name
         text = path.read_text(encoding="utf-8") if path.exists() else ""
         path.parent.mkdir(parents=True, exist_ok=True)
         fresh = path.with_suffix(".vtm")
@@ -747,10 +517,10 @@ class RustDesk:
         return RUSTDESK_DIR / "vnc-tunnel-manager.json"
 
     def _prepare(self) -> None:
-        busy = listening_ports()
+        busy = system.listening_ports(self.PORTS)
         free = (p for p in self.PORTS if p not in busy)
-        self.ports = [next(free) for _ in RUSTDESK_TARGETS]
-        ours = [(port, *target) for port, target in zip(self.ports, RUSTDESK_TARGETS)]
+        self.ports = [next(free) for _ in SERVER.targets()]
+        ours = [(port, *target) for port, target in zip(self.ports, SERVER.targets())]
         displays = {port_for(d) for d in DISPLAYS}
         name = self._peer_file().name
 
@@ -779,14 +549,14 @@ class RustDesk:
     def _adopt(self) -> bool:
         """The user's own RustDesk may still hold tunnels of ours from last time: it opens a
         computer only once, so asking again would get no answer. True if they are all there."""
-        busy, open_now = listening_ports(), {}
+        busy, open_now = system.listening_ports(self.PORTS), {}
         for port, *target in read_forwards(self._config(f"peers/{self._peer_file().name}"))[0]:
             if port in self.PORTS and port in busy \
-                    and os.path.basename(process_path(busy[port])).lower() == "rustdesk.exe":
+                    and os.path.basename(system.process_path(busy[port])).lower() == RUSTDESK.exe:
                 open_now[tuple(target)] = port
-        if not all(target in open_now for target in RUSTDESK_TARGETS):
+        if not all(target in open_now for target in SERVER.targets()):
             return False
-        self.ports = [open_now[target] for target in RUSTDESK_TARGETS]
+        self.ports = [open_now[target] for target in SERVER.targets()]
         return True
 
     def token(self) -> str:
@@ -797,7 +567,7 @@ class RustDesk:
     def open_on(self, page: str) -> str | None:
         """Choose the page RustDesk's main window opens on. Returns the one there was, None if
         the file was left alone: the sign-in is in there too, so it is never rewritten blindly."""
-        path = RUSTDESK_DIR / "config" / "RustDesk_local.toml"
+        path = RUSTDESK_DIR / system.RUSTDESK_CONFIG / "RustDesk_local.toml"
         try:
             text = path.read_text(encoding="utf-8")
         except FileNotFoundError:
@@ -821,32 +591,36 @@ class RustDesk:
         return found.group(1) if found else ""
 
     @staticmethod
-    def _logs() -> dict[Path, bytes]:
-        """RustDesk's current logs: ours is in flutter_ffi, one opened by the user writes in log."""
-        logs = {}
-        for path in (RUSTDESK_DIR / "log").glob("**/*_rCURRENT.log"):
-            if path.parent.name in ("log", "flutter_ffi"):
+    def _logs() -> dict[tuple[Path, int], bytes]:
+        """RustDesk's current logs: ours is in flutter_ffi, the main window writes in the folder itself.
+
+        Every start sets the old file aside and opens a new one with the same name: the number of the
+        file tells them apart."""
+        logs, folder = {}, RUSTDESK_DIR / system.RUSTDESK_LOGS
+        for path in folder.glob("**/*_rCURRENT.log"):
+            if path.parent.name in (folder.name, "flutter_ffi"):
                 try:
-                    logs[path] = path.read_bytes()
+                    with open(path, "rb") as file:
+                        logs[path, os.fstat(file.fileno()).st_ino] = file.read()
                 except OSError:
                     pass
         return logs
 
     def mark_log(self) -> None:
-        self.log_mark = {path: len(data) for path, data in self._logs().items()}
+        self.log_mark = {key: len(data) for key, data in self._logs().items()}
 
     def new_log(self) -> str:
         """What RustDesk has written since `mark_log`."""
         new = []
-        for path, data in self._logs().items():
-            size = self.log_mark.get(path, 0)
+        for key, data in self._logs().items():
+            size = self.log_mark.get(key, 0)
             new.append(data[size if size <= len(data) else 0:].decode("utf-8", "replace"))
         return "\n".join(new)
 
     # ── process ──
     def owner(self) -> int:
         """PID of whoever holds our ports: our RustDesk or the user's."""
-        return listening_ports().get(self.ports[0], 0) if self.ports else 0
+        return system.listening_ports(self.ports[:1]).get(self.ports[0], 0) if self.ports else 0
 
     def running(self) -> bool:
         return bool(self.owner())
@@ -855,65 +629,96 @@ class RustDesk:
         """Is it the one we started? If the user had one open, that one does the work instead."""
         return bool(self.proc and self.proc.poll() is None)
 
-    def start(self, stopped) -> None:
-        self.stop()
+    def _launch(self, env: dict, *args: str) -> subprocess.Popen:
         try:
             program = rustdesk_program()
-        except (OSError, zipfile.BadZipFile) as exc:
+        except OSError as exc:
             raise RouteError("rd_start", f"RustDesk could not be prepared: {exc}", True) from exc
         if not program:
             raise RouteError("rd_start", "RustDesk is missing: the antivirus may have removed it.", True)
-        users_own = _user32.FindWindowW(self.MAIN_WINDOW, "RustDesk")
+        try:
+            self.errors = tempfile.TemporaryFile()          # a few lines, in case it does not start
+            return subprocess.Popen([program, *args], cwd=os.path.dirname(program), stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.DEVNULL, stderr=self.errors, env=env)
+        except (OSError, ValueError) as exc:
+            raise RouteError("rd_start", f"RustDesk could not be started: {exc}", True) from exc
+
+    def start(self, stopped) -> None:
+        self.stop()
+        # On Windows a RustDesk that is already open takes over the requests of the others.
+        users_own = system.RUSTDESK_HANDS_OVER and system.find_window(self.MAIN_WINDOW, "RustDesk")
         if users_own and self._adopt():
             return
-        if users_own and re.search(r"[&#%+]", RUSTDESK_PASS):
+        if users_own and re.search(r"[&#%+]", SERVER.rustdesk_password):
             # A RustDesk that is already open gets the request as an address, which garbles these.
             raise RouteError("rd_start", "Close the RustDesk window and try again.", True)
         try:
             self._prepare()
-            self.proc = subprocess.Popen(
-                [program, "--port-forward", self.peer(), "--password", RUSTDESK_PASS],
-                cwd=os.path.dirname(program), stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                env={**os.environ, "RUSTDESK_APPNAME": "rustdesk.exe",
-                     "DISABLE_RUSTDESK_RESTORE_WINDOW_POSITION": "1"})
         except (OSError, ValueError) as exc:
             raise RouteError("rd_start", f"RustDesk could not be started: {exc}", True) from exc
+        self.proc = self._launch({**os.environ, **system.RUSTDESK_ENV},
+                                 "--port-forward", self.peer(), "--password", SERVER.rustdesk_password)
         self.job.add(self.proc)
         threading.Thread(target=self._tidy_windows, args=(self.proc,), daemon=True).start()
         end = time.monotonic() + self.START_TIMEOUT
         while not self.running():
-            if stopped() or time.monotonic() > end:
+            if stopped() or time.monotonic() > end or not system.RUSTDESK_HANDS_OVER and not self.ours():
                 self.stop()
-                raise RouteError("rd_start", "RustDesk does not start. If you already have it open, "
-                                             "close it and try again.", True)
+                self.errors.seek(0)
+                library = re.search(rb"(\S+\.so\S*): cannot open", self.errors.read())     # only on Linux
+                raise RouteError("rd_start", f"RustDesk does not start: this PC lacks {library[1].decode()}."
+                                 if library else "RustDesk does not start. If you already have it open, "
+                                                 "close it and try again.", True)
             time.sleep(0.05)
+
+    def open_sign_in(self, stopped) -> None:
+        """Show the window where the user signs in."""
+        if system.RUSTDESK_SIGN_IN:
+            # On Linux the copy with the tunnels cannot show it: this one only does that. It gets the
+            # environment of the desktop as it is, because it opens the browser.
+            self.signing = self._launch(dict(os.environ), *system.RUSTDESK_SIGN_IN)
+            self.job.add(self.signing)
+        elif not self.running():
+            self.start(stopped)
+
+    def close_sign_in(self) -> None:
+        proc, self.signing = self.signing, None
+        self._end(proc)
+
+    @staticmethod
+    def _end(proc: subprocess.Popen | None) -> None:
+        if proc and proc.poll() is None:
+            proc.kill()
+            try:
+                proc.wait(5)
+            except subprocess.TimeoutExpired:
+                pass
 
     def _tidy_windows(self, proc: subprocess.Popen) -> None:
         """Keep the tunnel window hidden: RustDesk shows it by itself at startup."""
         end = time.monotonic() + 15
         while time.monotonic() < end and proc.poll() is None:
-            for hwnd, kind, title in windows_of(proc.pid):
-                if kind == self.TUNNEL_WINDOW != self.shown and _user32.IsWindowVisible(hwnd):
-                    _user32.ShowWindowAsync(hwnd, SW_HIDE)
-                elif kind == self.MAIN_WINDOW and title == "RustDesk":
+            for hwnd, kind, title in system.rustdesk_windows(proc.pid):
+                hidden = kind == self.TUNNEL_WINDOW or not system.RUSTDESK_HANDS_OVER
+                if hidden and kind != self.shown and system.is_visible(hwnd):
+                    system.hide_window(hwnd)
+                elif system.RUSTDESK_HANDS_OVER and kind == self.MAIN_WINDOW and title == "RustDesk":
                     # With the original title, people opening their own RustDesk would see this
                     # one come up instead.
-                    set_window_title(hwnd, f"RustDesk ({APP_NAME})")
+                    system.set_window_title(hwnd, f"RustDesk ({APP_NAME})")
             time.sleep(0.02)
 
     def _windows(self, kind: str) -> list[int]:
-        pid = self.owner() or (self.proc.pid if self.proc else 0)
-        return [hwnd for hwnd, found, _ in windows_of(pid) if found == kind] if pid else []
+        pid = self.signing.pid if self.signing else self.owner() or (self.proc.pid if self.proc else 0)
+        return [hwnd for hwnd, found, _ in system.rustdesk_windows(pid) if found == kind] if pid else []
 
     def visible(self, kind: str) -> bool:
-        return any(_user32.IsWindowVisible(hwnd) for hwnd in self._windows(kind))
+        return any(system.is_visible(hwnd) for hwnd in self._windows(kind))
 
     def show(self, kind: str = TUNNEL_WINDOW) -> bool:
         self.shown = kind
         for hwnd in self._windows(kind):
-            _user32.ShowWindowAsync(hwnd, SW_SHOW)
-            focus_window(hwnd)
+            system.show_window(hwnd)
             return True
         return False
 
@@ -923,20 +728,16 @@ class RustDesk:
     def hide(self) -> None:
         self.shown = ""
         if self.proc and self.proc.poll() is None:
-            for hwnd, _, _ in windows_of(self.proc.pid):
-                if _user32.IsWindowVisible(hwnd):
-                    _user32.ShowWindowAsync(hwnd, SW_HIDE)
+            for hwnd, _, _ in system.rustdesk_windows(self.proc.pid):
+                if system.is_visible(hwnd):
+                    system.hide_window(hwnd)
 
     def stop(self) -> None:
         """Close our RustDesk, never the user's, and give back the tunnels set aside."""
+        self.close_sign_in()
         proc, self.proc = self.proc, None
         self.shown = ""
-        if proc and proc.poll() is None:
-            proc.kill()
-            try:
-                proc.wait(5)
-            except subprocess.TimeoutExpired:
-                pass
+        self._end(proc)
         self._put_back()
 
 
@@ -950,7 +751,7 @@ class Route:
     SHOW_AFTER = 25             # after this silence RustDesk is waiting for a person
     LOGIN_TIMEOUT = 170         # the server drops whoever has not logged in after 180 s
 
-    def __init__(self, job: "ChildJob"):
+    def __init__(self, job: "system.ChildJob"):
         self.rustdesk = RustDesk(job)
         self.signing_in = False
         self._turn = threading.Lock()
@@ -1003,12 +804,12 @@ class Route:
         try:
             if not rustdesk.running():
                 page = rustdesk.open_on(RustDesk.LOGIN_PAGE)
-                rustdesk.start(stopped)
+            rustdesk.open_sign_in(stopped)
             end = time.monotonic() + 10
             while not rustdesk.visible(window) and time.monotonic() < end and not stopped():
                 rustdesk.show(window)
                 time.sleep(0.2)
-            # Closing its window only hides it. A minimised one still counts as visible.
+            # On Windows closing its window only hides it. A minimised one still counts as visible.
             while not stopped():
                 here = rustdesk.visible(window)
                 token = rustdesk.token()
@@ -1027,20 +828,25 @@ class Route:
                 if done:
                     time.sleep(1)               # it may still be writing the rest of the account
                 rustdesk.stop()                 # it reads the sign-in only when it starts again
+            rustdesk.close_sign_in()
             if page is not None and not rustdesk.running():
                 rustdesk.open_on(page)
             self.signing_in = False
             self._turn.release()
 
+    def forget(self) -> None:
+        """The server is another one: nothing learnt so far holds."""
+        self._best, self._direct_until = 0, 0.0
+
     def _find(self, stopped, say, log) -> tuple[str, int]:
-        direct = REMOTE_HOST, SSH_PORT
-        if not RUSTDESK_ID:
+        direct = SERVER.host, SERVER.ssh_port
+        if not SERVER.rustdesk_id:
             return direct
         rustdesk = self.rustdesk
         reused = rustdesk.running()
         if not reused:
-            owner = listening_ports().get(RUSTDESK_MANUAL_PORT)
-            if owner and os.path.basename(process_path(owner)).lower() == "rustdesk.exe" \
+            owner = system.listening_ports([RUSTDESK_MANUAL_PORT]).get(RUSTDESK_MANUAL_PORT)
+            if owner and os.path.basename(system.process_path(owner)).lower() == RUSTDESK.exe \
                     and ssh_answer("127.0.0.1", RUSTDESK_MANUAL_PORT, 10, lambda _: not stopped()) == "ssh":
                 log(f"using the tunnel already open in RustDesk on port {RUSTDESK_MANUAL_PORT}")
                 return "127.0.0.1", RUSTDESK_MANUAL_PORT
@@ -1074,11 +880,12 @@ class Route:
                 log("RustDesk is taking long: it may be waiting for a password, a code or a confirmation")
             return not stopped() and rustdesk.running()
 
-        order = sorted(range(len(RUSTDESK_TARGETS)), key=lambda i: i != self._best)
+        targets = SERVER.targets()
+        order = sorted(range(len(targets)), key=lambda i: i != self._best)
         inside = False                  # RustDesk on the server let us in
         try:
             for i in order:
-                host, port = RUSTDESK_TARGETS[i]
+                host, port = targets[i]
                 rustdesk.mark_log()
                 answer = ssh_answer("127.0.0.1", rustdesk.ports[i], self.LOGIN_TIMEOUT, keep)
                 if stopped():
@@ -1142,25 +949,26 @@ class Route:
         if re.search(r"\b(log(ged|ging)?|sign(ed|ing)?)[ -]?in\b", reason, re.IGNORECASE):
             raise RouteError("rd_login", "RustDesk asks you to sign in with a free account, just once.")
         if re.search(r"ID does not exist", reason, re.IGNORECASE):
-            raise RouteError("rd_offline", f"RustDesk does not know the ID {RUSTDESK_ID}: compare it with the "
+            raise RouteError("rd_offline", f"RustDesk does not know the ID {SERVER.rustdesk_id}: compare it with the "
                              "one RustDesk shows on the server.", True)
         if re.search(r"offline|not exist", reason, re.IGNORECASE):
-            raise RouteError("rd_offline", f"The server is not online in RustDesk (ID {RUSTDESK_ID}): "
+            raise RouteError("rd_offline", f"The server is not online in RustDesk (ID {SERVER.rustdesk_id}): "
                              "it may be off, or RustDesk may not be running there.", True)
         parts = [part.strip() for part in reason.splitlines() if part.strip()] or ["no reason given"]
         # The public server opens every refusal with the same sentence: the reason is the next one.
         general = len(parts) > 1 and re.match(r"the connection is not allowed", parts[0], re.IGNORECASE)
-        hint = " Check your Internet connection." if re.search(r"os error|^Failed to connect to ", reason) else ""
+        hint = (" Check your Internet connection."
+                if re.search(r"os error|failed to lookup address|^Failed to connect to ", reason) else "")
         raise RouteError("rd_network", f"RustDesk cannot connect: {parts[bool(general)].rstrip('. ')}.{hint}", True)
 
 
 # ───────────────────────── SSH connection ─────────────────────────
 def write_password_file(plink: str, password: str) -> str:
-    """With -pwfile the password does not show up in the Windows process list.
+    """With -pwfile the password does not show up in the list of processes.
 
     PuTTY versions before 0.77 only know -pw: for those the answer is empty.
     """
-    if file_version(plink) < (0, 77):
+    if system.file_version(plink) < (0, 77):
         return ""
     handle, path = tempfile.mkstemp(prefix="vtm-")
     with os.fdopen(handle, "w", encoding="utf-8", newline="") as stream:
@@ -1181,7 +989,7 @@ def ssh_command(plink: str, host: str, port: int, host_key: str, login: tuple[st
     """plink's command line up to the server. A command to run there may follow."""
     user, password = login
     cmd = [plink]
-    if prepare_putty_session():
+    if system.prepare_putty_session(PUTTY_SESSION, KEEPALIVE_SECONDS):
         cmd += ["-load", PUTTY_SESSION]
     cmd += ["-ssh", "-P", str(port), "-batch", *options]
     cmd += ["-pwfile", password_file] if password_file else ["-pw", password]
@@ -1247,9 +1055,9 @@ class Session:
     """
 
     def __init__(self, disp, plink, host_key, auto_reconnect, post, job, previous=None, route=None,
-                 login=lambda: (SSH_USER, SSH_PASS)):
+                 login=lambda: (SERVER.users[0], SERVER.password)):
         self.disp, self.port, self.plink = disp, port_for(disp), plink
-        self.endpoint = REMOTE_HOST, SSH_PORT       # where plink connects: it depends on the route
+        self.endpoint = SERVER.host, SERVER.ssh_port       # where plink connects: it depends on the route
         self._host_key, self._auto_reconnect, self._login = host_key, auto_reconnect, login
         self._post_raw, self._job, self._previous, self._route = post, job, previous, route
         self._stop = threading.Event()
@@ -1321,9 +1129,9 @@ class Session:
     def _attempt(self) -> tuple[Failure, PlinkOutput, float]:
         """One connection: the port, the route, then plink from start to end."""
         output = PlinkOutput(self.port)
-        owner = listening_ports().get(self.port)
+        owner = system.listening_ports([self.port]).get(self.port)
         if owner is not None:
-            program = os.path.basename(process_path(owner)) or "another program"
+            program = os.path.basename(system.process_path(owner)) or "another program"
             return Failure("port", f"Port {self.port} is already taken by {program}."), output, 0
         if not self._route:
             return self._connect(output)
@@ -1355,7 +1163,7 @@ class Session:
                     ssh_command(self.plink, *self.endpoint, self._host_key(), login, password_file,
                                 "-N", "-v", "-L", f"{self.port}:localhost:{self.port}"),
                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                    creationflags=CREATE_NO_WINDOW)
+                    **system.POPEN)
             proc = self._proc
             self._job.add(proc)
             watchdog.start()
@@ -1393,16 +1201,17 @@ class Session:
 @dataclass(frozen=True)
 class Profile:
     title: str
-    options: tuple[str, ...]    # for TightVNC Viewer
+    encoding: str               # for TightVNC Viewer
+    levels: tuple[int, int]     # without compression: zlib and JPEG, from 0 to 9
     mbit: int                   # with compression: most bandwidth used, in Mbit/s
     quality: int                # with compression: 18 = nearly perfect, 30 = lighter
 
 
 # "slow" has the values of the original programs, for both ways of seeing a display.
 PROFILES = {
-    "slow": Profile("Slow line", ("-encoding=zrle", "-compressionlevel=9", "-jpegimagequality=3"), 8, 23),
-    "normal": Profile("Normal line", ("-encoding=tight", "-compressionlevel=6", "-jpegimagequality=6"), 15, 21),
-    "fast": Profile("Fast line", ("-encoding=tight", "-compressionlevel=1", "-jpegimagequality=9"), 30, 19),
+    "slow": Profile("Slow line", "zrle", (9, 3), 8, 23),
+    "normal": Profile("Normal line", "tight", (6, 6), 15, 21),
+    "fast": Profile("Fast line", "tight", (1, 9), 30, 19),
 }
 
 
@@ -1416,19 +1225,21 @@ class Screen:
     placed: float = 0.0         # when it was first put there
 
 
-# Main window of TightVNC (False) and of the compressed video (True), to swap one for the other.
-WINDOW_CLASS = {False: "tvnviewer-session-window", True: "pygame"}
+# Main window of a screen without compression (False) and with it (True), to swap one for the other.
+WINDOW_CLASS = {False: "tvnviewer-session-window" if TIGHTVNC else system.VIDEO_WINDOW_CLASS,
+                True: system.VIDEO_WINDOW_CLASS}
 
 
 def viewer_command(viewer: str, disp: int, profile: Profile, view_only: bool,
                    fullscreen: bool, fit: bool = False) -> list[str]:
     # VNC only looks at the first 8 characters of the password. By passing just those, the whole
     # password, which is also the SSH one, does not show up in the process list.
-    cmd = [viewer, "-host=localhost", f"-port={port_for(disp)}", f"-password={SSH_PASS[:8]}",
-           *profile.options,
+    zlib, jpeg = profile.levels
+    cmd = [viewer, "-host=localhost", f"-port={port_for(disp)}", f"-password={SERVER.password[:8]}",
+           f"-encoding={profile.encoding}", f"-compressionlevel={zlib}", f"-jpegimagequality={jpeg}",
            "-copyrect=yes", "-mousecursor=local", f"-scale={'auto' if fit else 100}",
            "-useclipboard=yes"]
-    if file_version(viewer) >= (4,):
+    if system.file_version(viewer) >= (4,):
         # TightVNC 4 warns that VNC is not encrypted. Here the traffic is already inside the SSH
         # tunnel. Version 2.8 does not know this option and would stop.
         cmd.append("-unencrypted=allow")
@@ -1447,7 +1258,7 @@ def video_libraries_missing() -> bool:
 
 
 def video_command(options: dict) -> list[str]:
-    """Another copy of this program that only shows a video: see `run_video`."""
+    """Another copy of this program that only shows a display: see `run_video`."""
     program = [sys.executable] if getattr(sys, "frozen", False) else [sys.executable, os.path.abspath(__file__)]
     return [*program, "--video", json.dumps(options)]
 
@@ -1458,10 +1269,11 @@ class RemoteCommand:
     # plink's own lines once the command has started: they say nothing about the command.
     CHATTER = re.compile(r"(Session|Server|Remote side) sent |Sent EOF|Main session channel closed|"
                          r"All channels closed|Disconnected|FATAL ERROR|Remote side unexpectedly|"
-                         r"(Initiating|Received) (key|new)|Re-?key", re.IGNORECASE)
+                         r"(Initiating|Received) (key|new)|Re-?key|(Network error: )?(Connection (reset|timed out)|"
+                         r"Broken pipe|No route to host|Network is unreachable)", re.IGNORECASE)
 
     def __init__(self, options: dict, script: str, user: str):
-        self._job = ChildJob()              # however this process ends, plink ends too
+        self._job = system.ChildJob()              # however this process ends, plink ends too
         self._output = PlinkOutput(0)
         login = user, Settings(Path(options["settings"])).password(user)
         self._password_file = write_password_file(options["plink"], login[1])
@@ -1470,7 +1282,7 @@ class RemoteCommand:
                 [*ssh_command(options["plink"], options["host"], options["port"], options["host_key"],
                               login, self._password_file, "-v"), script],
                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                creationflags=CREATE_NO_WINDOW)
+                **system.POPEN)
         except OSError:
             forget_password_file(self._password_file)
             raise
@@ -1504,26 +1316,28 @@ class RemoteCommand:
 
 
 def run_video(options: dict) -> int:
-    """The process of a video window. It lives apart because pygame wants a main thread of its own.
+    """The process of our own screen window. It lives apart because pygame wants a main thread of its own.
 
     Returns WITHOUT_COMPRESSION if it failed and the user wants to see the display anyway."""
+    system.prepare_process(video=True)
     from video_window import VideoError, VideoOptions, VideoWindow
 
-    disp = options["disp"]
+    if not SERVER.recall(Settings(Path(options["settings"]))["server"]) and not SERVER.host:
+        system.show_error(APP_NAME, "The server's data cannot be read any more: choose its file again.")
+        return 1
+    disp, profile = options["disp"], PROFILES.get(options["profile"], PROFILES["slow"])
+    compressed = options["compressed"]
     try:
-        try:
-            ctypes.windll.shcore.SetProcessDpiAwareness(2)
-        except (AttributeError, OSError):
-            pass
         VideoWindow(
-            VideoOptions(disp, options["vnc_port"], SSH_PASS[:8], options["name"], options["mbit"],
-                         options["quality"], options["fullscreen"], options["view_only"],
-                         options["user"], tuple(options["users"])),
+            VideoOptions(disp, options["vnc_port"], SERVER.password[:8], options["name"], profile.mbit,
+                         profile.quality, options["fullscreen"], options["view_only"],
+                         options["user"], tuple(options["users"]), None if compressed else profile.levels,
+                         compressed or options["fit"], icon_parts(COLORS)),
             options["vnc_port"], lambda script, user: RemoteCommand(options, script, user)).run()
     except (VideoError, OSError) as exc:
-        MB_YESNO, MB_ICONWARNING, MB_SETFOREGROUND, IDYES = 0x4, 0x30, 0x10000, 6
-        if _user32.MessageBoxW(None, f"{exc}\n\nOpen the display without compression?", f"Display :{disp}",
-                               MB_YESNO | MB_ICONWARNING | MB_SETFOREGROUND) == IDYES:
+        if not compressed:
+            system.show_error(f"Display :{disp}", str(exc))
+        elif system.ask(f"Display :{disp}", f"{exc}\n\nOpen the display without compression?"):
             return WITHOUT_COMPRESSION
     return 0
 
@@ -1539,22 +1353,23 @@ COLORS = {
 
 
 def apply_style(root: tk.Misc) -> None:
-    c = COLORS
+    c, font = COLORS, system.font
+    system.prepare_look(root, c)
     style = ttk.Style(root)
     style.theme_use("clam")
     root.configure(bg=c["bg"])
-    style.configure(".", background=c["bg"], foreground=c["text"], font=("Segoe UI", 10),
+    style.configure(".", background=c["bg"], foreground=c["text"], font=font(10),
                     bordercolor=c["line"], lightcolor=c["card"], darkcolor=c["card"],
                     focuscolor=c["accent"])
     style.configure("Card.TFrame", background=c["card"])
     style.configure("Border.TFrame", background=c["line"])
     for name, extra in {
-        "Title.TLabel": {"font": ("Segoe UI Semibold", 15)},
-        "Muted.TLabel": {"foreground": c["muted"], "font": ("Segoe UI", 9)},
+        "Title.TLabel": {"font": font(15, bold=True)},
+        "Muted.TLabel": {"foreground": c["muted"], "font": font(9)},
         "Card.TLabel": {"background": c["card"]},
-        "Name.TLabel": {"background": c["card"], "font": ("Segoe UI Semibold", 11)},
+        "Name.TLabel": {"background": c["card"], "font": font(11, bold=True)},
         "Status.TLabel": {"background": c["card"], "foreground": c["muted"]},
-        "Column.TLabel": {"background": c["card"], "foreground": c["muted"], "font": ("Segoe UI", 9)},
+        "Column.TLabel": {"background": c["card"], "foreground": c["muted"], "font": font(9)},
         "Error.TLabel": {"background": c["card"], "foreground": c["error"]},
     }.items():
         style.configure(name, **extra)
@@ -1581,24 +1396,11 @@ def apply_style(root: tk.Misc) -> None:
               bordercolor=[("focus", c["text"]), ("selected", c["accent"])],
               lightcolor=[("selected", c["accent"])], darkcolor=[("selected", c["accent"])],
               relief=[("selected", "solid")])
-    # The tick of "clam" is an X, which reads as a no: the Windows one is used instead.
-    style.element_create("Native.indicator", "from", "vista", "Checkbutton.indicator")
-    style.layout("TCheckbutton", [("Checkbutton.padding", {"sticky": "nswe", "children": [
-        ("Native.indicator", {"side": "left", "sticky": ""}),
-        ("Checkbutton.focus", {"side": "left", "sticky": "w", "children": [
-            ("Checkbutton.label", {"sticky": "nswe"})]})]})])
-    style.configure("TCheckbutton", padding=(0, 2))
-    style.map("TCheckbutton", background=[("active", c["bg"])])
-    style.element_create("Native.radio", "from", "vista", "Radiobutton.indicator")
-    style.layout("TRadiobutton", [("Radiobutton.padding", {"sticky": "nswe", "children": [
-        ("Native.radio", {"side": "left", "sticky": ""}),
-        ("Radiobutton.focus", {"side": "left", "sticky": "w", "children": [
-            ("Radiobutton.label", {"sticky": "nswe"})]})]})])
-    style.configure("TRadiobutton", padding=(0, 2))
-    style.map("TRadiobutton", background=[("active", c["bg"])])
+    system.draw_marks(root, style, c)
 
     # The switch next to each "Open screen" button.
-    root.switches = [make_switch(root, color, on) for color, on in ((c["idle"], False), (c["accent"], True))]
+    root.switches = [make_switch(root, c["card"], color, on)
+                     for color, on in ((c["idle"], False), (c["accent"], True))]
     style.element_create("Switch.indicator", "image", root.switches[0], ("selected", root.switches[1]))
     style.layout("Switch.TCheckbutton", [("Checkbutton.padding", {"sticky": "nswe", "children": [
         ("Switch.indicator", {"side": "left", "sticky": ""}),
@@ -1608,46 +1410,32 @@ def apply_style(root: tk.Misc) -> None:
     style.map("Switch.TCheckbutton", background=[("active", c["card"])])
 
     style.configure("TMenubutton", background=c["card"], padding=(8, 2), borderwidth=1, relief="solid",
-                    arrowcolor=c["muted"], font=("Segoe UI Semibold", 10))
+                    arrowcolor=c["muted"], font=font(10, bold=True))
     style.map("TMenubutton", background=[("active", c["hover"])], bordercolor=[("focus", c["accent"])])
 
 
-def make_switch(root: tk.Misc, color: str, on: bool) -> tk.PhotoImage:
-    """A pill with a white knob, on the right when it is on."""
-    height = max(12, round(root.winfo_fpixels("1i") / 96 * 16))
-    width, gap, radius = height * 2 - height // 4, height // 7 + 1, height / 2
-    knob = width - radius if on else radius
-    card, pill = ([int(value[i:i + 2], 16) for i in (1, 3, 5)] for value in (COLORS["card"], color))
-
-    def share(x: float, y: float, center: float, size: float) -> float:
-        """How much of the pixel is inside the circle: the edge comes out smooth."""
-        return min(1.0, max(0.0, size + 0.5 - ((x - center) ** 2 + (y - radius) ** 2) ** 0.5))
-
-    image = tk.PhotoImage(master=root, width=width + height // 2, height=height)   # some room before the text
-    rows = []
-    for y in range(height):
-        row = []
-        for x in range(width + height // 2):
-            px, py = x + 0.5, y + 0.5
-            inside = share(px, py, min(max(px, radius), width - radius), radius)
-            white = share(px, py, knob, radius - gap)
-            mixed = (round((b * (1 - inside) + p * inside) * (1 - white) + 255 * white) for b, p in zip(card, pill))
-            row.append("#%02x%02x%02x" % tuple(mixed))
-        rows.append("{" + " ".join(row) + "}")
-    image.put(" ".join(rows))
-    return image
+def window_state(window: tk.Tk) -> str:
+    """"normal", "zoomed" (maximized) or something else. X11 does not count "zoomed" as a state."""
+    if window.state() == "normal" and window.tk.call("tk", "windowingsystem") == "x11" \
+            and window.attributes("-zoomed"):
+        return "zoomed"
+    return window.state()
 
 
-def make_icon(root: tk.Misc) -> tk.PhotoImage:
-    """A screen with a green dot inside: no icon file to carry around."""
-    icon = tk.PhotoImage(master=root, width=32, height=32)
-    icon.put(COLORS["accent"], to=(2, 5, 30, 24))
-    icon.put("#ffffff", to=(4, 7, 28, 22))
-    icon.put(COLORS["accent"], to=(13, 24, 19, 27))
-    icon.put(COLORS["accent"], to=(9, 27, 23, 29))
-    for y, half in enumerate((2, 4, 4, 5, 5, 5, 5, 4, 4, 2)):
-        icon.put(COLORS["ok"], to=(16 - half, 10 + y - 1, 16 + half, 10 + y))
-    return icon
+def maximize(window: tk.Tk) -> None:
+    if window.tk.call("tk", "windowingsystem") == "x11":
+        window.attributes("-zoomed", True)
+    else:
+        window.state("zoomed")
+
+
+def make_modal(window: tk.Toplevel) -> None:
+    """Keep the other windows from answering. X11 refuses until the window is on the screen."""
+    try:
+        window.grab_set()
+    except tk.TclError:
+        if window.winfo_exists():
+            window.after(50, make_modal, window)
 
 
 def duration(seconds: float) -> str:
@@ -1670,9 +1458,7 @@ class Row:
             row=index * 2 + 1, column=0, columnspan=7, sticky="ew")
         line = index * 2 + 2
 
-        size = px(12)
-        self.dot = tk.Canvas(parent, width=size, height=size, bg=COLORS["card"], highlightthickness=0)
-        self.dot_id = self.dot.create_oval(1, 1, size - 2, size - 2, outline="", fill=COLORS["idle"])
+        self.dot = ttk.Label(parent, style="Card.TLabel")
         self.dot.grid(row=line, column=0, padx=(px(14), px(8)), **pad)
 
         self.name = ttk.Label(parent, style="Name.TLabel")
@@ -1703,7 +1489,8 @@ class Row:
         menu.add_command(label=f"Copy the address localhost:{port_for(disp)}",
                          command=lambda: app.copy(f"localhost:{port_for(disp)}"))
         menu.tk_popup(self.more.winfo_rootx(), self.more.winfo_rooty() + self.more.winfo_height())
-        menu.grab_release()
+        if sys.platform == "win32":     # elsewhere it would leave the menu open
+            menu.grab_release()
 
     def render(self) -> None:
         app, disp = self.app, self.disp
@@ -1711,7 +1498,7 @@ class Row:
         self.name.configure(text=f"Display :{disp}" + (f"  {name}" if name else ""))
 
         color, text, button, enabled, error = app.describe(disp)
-        self.dot.itemconfigure(self.dot_id, fill=COLORS[color])
+        self.dot.configure(image=app.dots[color])
         self.text.configure(text=text, style="Error.TLabel" if error else "Status.TLabel")
         self.tunnel.configure(text=button, state="normal" if enabled else "disabled")
 
@@ -1719,12 +1506,12 @@ class Row:
 class TunnelManagerApp:
     POLL_MS, TICK_MS = 100, 1000
     START_TIME = 15             # seconds a screen may take to show its window
-    OTHER_TUNNELS = ("putty.exe", "ssh.exe", "rustdesk.exe")    # they open tunnels too, but are not ours to close
+    OTHER_TUNNELS = ("putty", "ssh", "rustdesk")    # they open tunnels too, but are not ours to close
 
     def __init__(self, master: tk.Tk, settings: Settings | None = None):
         self.master = master
         self.settings = settings or Settings()
-        self.job = ChildJob()
+        self.job = system.ChildJob()
         self.route = Route(self.job)
         self.events: queue.Queue = queue.Queue()
         self.sessions: dict[int, Session] = {}
@@ -1748,10 +1535,12 @@ class TunnelManagerApp:
         self.closing = False
 
         master.title(APP_NAME)
-        self.icon = make_icon(master)
+        self.icon = make_icon(master, COLORS)
         master.iconphoto(True, self.icon)
         apply_style(master)
         self.scale = master.winfo_fpixels("1i") / 96
+        self.dots = {name: make_dot(master, COLORS["card"], COLORS[name], self.px(12))
+                     for name in ("idle", "ok", "busy", "error")}
         self.timers = {}
         self._build()
         self.scan_ports()
@@ -1759,9 +1548,11 @@ class TunnelManagerApp:
         self._restore_window()
         master.bind("<Configure>", self._window_moved)
         master.protocol("WM_DELETE_WINDOW", self.quit)
+        master.update()             # all drawn: on Linux the desktop may now ask to open its keyring
+        self._find_server()
         self._repeat("pump", self.POLL_MS, self._pump)
         self._repeat("tick", self.TICK_MS, self._rescan)
-        if missing_tools(self.settings):
+        if missing_tools(self.settings) or not SERVER.host:
             master.after(200, self.open_setup)
 
     def _repeat(self, name: str, ms: int, action) -> None:
@@ -1856,7 +1647,7 @@ class TunnelManagerApp:
         self.log_frame.columnconfigure(0, weight=1)
         self.log_frame.rowconfigure(0, weight=1)
         self.log_text = tk.Text(self.log_frame, height=11, width=40, wrap="word", state="disabled",
-                                font=("Consolas", 9), relief="flat", bg=COLORS["card"],
+                                font=system.font(9, fixed=True), relief="flat", bg=COLORS["card"],
                                 fg=COLORS["text"], highlightthickness=1,
                                 highlightbackground=COLORS["line"], padx=px(8), pady=px(6))
         self.log_text.grid(row=0, column=0, sticky="nsew")
@@ -1906,7 +1697,7 @@ class TunnelManagerApp:
 
     def _save_window(self) -> None:
         master, saved = self.master, {**self.settings["window"], "log": self.log_open}
-        state = master.state()
+        state = window_state(master)
         if state in ("normal", "zoomed"):
             saved["zoomed"] = state == "zoomed"
         if state == "normal":
@@ -1931,14 +1722,12 @@ class TunnelManagerApp:
         geometry = size.group() if size else ""
         if place:
             x, y = map(int, place.groups())
-            title = wintypes.RECT(x + self.px(40), y, x + self.px(240), y + self.px(24))
-            MONITOR_DEFAULTTONULL = 0
-            if _user32.MonitorFromRect(ctypes.byref(title), MONITOR_DEFAULTTONULL):
+            if system.on_a_monitor(x + self.px(40), y, self.px(200), self.px(24)):
                 geometry += place.group()
         if geometry:
             master.geometry(geometry)
         if saved.get("zoomed") is True:
-            master.state("zoomed")
+            maximize(master)
 
     def _auto_reconnect_changed(self) -> None:
         self._save("auto_reconnect", self.auto_var.get())
@@ -1986,6 +1775,27 @@ class TunnelManagerApp:
             if screen:
                 self._start_screen(disp, screen)
 
+    # ── the server's data ──
+    def _find_server(self) -> None:
+        """Remembered from last time or, if not, in a file next to the program."""
+        if not SERVER.recall(self.settings["server"]) and not SERVER.host and CONNECTION_FILE.is_file():
+            try:
+                self.use_server(Server.read(CONNECTION_FILE))
+            except ValueError as exc:
+                self.log(f"{CONNECTION_FILE.name}: {exc}")
+        if not SERVER.host:
+            self.address.configure(text="The server's data is missing: see Required programs.")
+        self.render()
+
+    def use_server(self, found: Server) -> None:
+        if found != SERVER:
+            self.stop_all()
+            self.route.forget()
+            SERVER.take(found)
+        self._save("server", SERVER.to_save())      # even if it is the same: what was saved may be unreadable
+        self.log("the server's data has been read from the file and saved")
+        self.render()
+
     # ── user name ──
     def _fill_user_menu(self) -> None:
         menu, settings = self.user_menu, self.settings
@@ -1999,7 +1809,7 @@ class TunnelManagerApp:
         menu.add_command(label="Add another…", command=lambda: self.ask_user(adding=True))
         if user:
             menu.add_command(label=f"Password of {user}…", command=self.change_password)
-        if user and user not in SSH_USERS:
+        if user and SERVER.users and user not in SERVER.users:
             menu.add_command(label=f"Remove {user}", command=lambda: self.remove_user(user))
 
     def ask_user(self, adding: bool = False) -> bool:
@@ -2029,8 +1839,8 @@ class TunnelManagerApp:
 
     def remove_user(self, name: str) -> None:
         self._save("users", [other for other in self.settings["users"] if other != name])
-        self._save("passwords", {k: v for k, v in self.settings["passwords"].items() if k != name})
-        self.use_user(SSH_USER)
+        self._forget_password(name)
+        self.use_user(SERVER.users[0])
 
     def _reconnect(self) -> None:
         """Open the tunnels again with the new user name or password, one at a time as in `start_all`."""
@@ -2040,7 +1850,7 @@ class TunnelManagerApp:
         screens = {d: self._screen(d) or self.open_next.get(d) for d in active
                    if self._screen(d) or d in self.open_next}
         for screen in filter(None, screens.values()):
-            screen.place = screen.place or window_place(screen.proc.pid)
+            screen.place = screen.place or system.window_place(screen.proc.pid)
         for disp in active:
             self.close_tunnel(disp)
         self.open_next.update(screens)
@@ -2058,11 +1868,16 @@ class TunnelManagerApp:
         password = simpledialog.askstring(APP_NAME, question, show="•", parent=self.master)
         if password is None:
             return False
-        passwords = {k: v for k, v in self.settings["passwords"].items() if k != user}
+        self._forget_password(user)
         if password:
-            passwords[user] = encrypt(password)
-        self._save("passwords", passwords)
+            self._save("passwords", {**self.settings["passwords"], user: system.encrypt(user, password)})
         return True
+
+    def _forget_password(self, user: str) -> None:
+        passwords = dict(self.settings["passwords"])
+        if user in passwords:
+            system.forget(user, passwords.pop(user))
+            self._save("passwords", passwords)
 
     def _ask_password(self) -> None:
         """The server refused the user name or the password."""
@@ -2073,7 +1888,7 @@ class TunnelManagerApp:
         try:
             given = self._ask_new_password(
                 f"The server refuses {user} with this password.\n\n"
-                f"If {user} has a password of its own, type it here. Windows keeps it encrypted, and only\n"
+                f"If {user} has a password of its own, type it here. {system.PASSWORD_KEPT}, and only\n"
                 "your account on this PC can read it.\n\n"
                 "If the user name is wrong, press Cancel and choose another at the top of the window.")
         finally:
@@ -2109,12 +1924,12 @@ class TunnelManagerApp:
             left = max(0, round(st.when - now))
             return "busy", f"{st.detail} Trying again in {left} s.", "Close tunnel", True, False
         if disp in self.foreign:
-            path = process_path(self.foreign[disp])
+            path = system.process_path(self.foreign[disp])
             program = os.path.basename(path) or "another program"
             if program.lower() == PLINK.exe:
                 return ("ok", f"Tunnel already open outside this window.{screen}",
                         "Close tunnel", True, False)
-            if program.lower() in self.OTHER_TUNNELS:
+            if program.lower().removesuffix(".exe") in self.OTHER_TUNNELS:
                 return "ok", f"Tunnel already open with {program}.{screen}", "Close tunnel", False, False
             return ("error", f"Port {port_for(disp)} is taken by {program}. If it is a tunnel "
                     "you opened, Open screen works all the same.", "Open tunnel", False, True)
@@ -2128,10 +1943,11 @@ class TunnelManagerApp:
         for row in self.rows.values():
             row.render()
         rustdesk = self.route.rustdesk
-        through = rustdesk.proc is not None
+        through = bool(rustdesk.proc or rustdesk.signing)
         self.user_button.configure(text=self.settings.user() or "Choose…")
-        self.address.configure(text=f"on {REMOTE_HOST}, port {SSH_PORT}"
-                                    + (", through RustDesk" if through else ""))
+        if SERVER.host:
+            self.address.configure(text=f"on {SERVER.host}, port {SERVER.ssh_port}"
+                                        + (", through RustDesk" if through else ""))
         if through:
             hide = rustdesk.can_hide() and not self.route.signing_in
             self.rustdesk_button.configure(text="Hide RustDesk" if hide else "Show RustDesk")
@@ -2162,10 +1978,11 @@ class TunnelManagerApp:
         if self.is_active(disp):
             return
         plink = find_tool(PLINK, self.settings)
-        if not plink or not (self.settings.user() or self.ask_user()):
+        ready = plink and SERVER.host
+        if not ready or not (self.settings.user() or self.ask_user()):
             self.open_next.pop(disp, None)
             self.start_queue.clear()
-            if not plink:
+            if not ready:
                 self.open_setup()
             self.render()
             return
@@ -2225,7 +2042,7 @@ class TunnelManagerApp:
 
     def _close_foreign(self, disp: int) -> None:
         pid = self.foreign[disp]
-        if os.path.basename(process_path(pid)).lower() != PLINK.exe:
+        if os.path.basename(system.process_path(pid)).lower() != PLINK.exe:
             self.render()
             return
         if messagebox.askokcancel(
@@ -2234,8 +2051,8 @@ class TunnelManagerApp:
                 "\n\nClose it? Whoever is using it will be disconnected.",
                 icon="warning", default="cancel", parent=self.master):
             # The question may stay open for long: check again who is on the port.
-            if listening_ports().get(port_for(disp)) == pid and not terminate_pid(pid):
-                messagebox.showerror(APP_NAME, "Windows does not let me close that process.",
+            if system.listening_ports([port_for(disp)]).get(port_for(disp)) == pid and not system.terminate_pid(pid):
+                messagebox.showerror(APP_NAME, "The system does not let me close that process.",
                                      parent=self.master)
             self.timers["rescan"] = self.master.after(300, self._rescan)
 
@@ -2248,7 +2065,7 @@ class TunnelManagerApp:
 
     def scan_ports(self) -> None:
         """Look for whoever holds the ports of the displays that were not opened from here."""
-        busy = listening_ports()
+        busy = system.listening_ports([port_for(disp) for disp in DISPLAYS])
         self.foreign = {}
         for disp in DISPLAYS:
             pid = busy.get(port_for(disp))
@@ -2265,23 +2082,28 @@ class TunnelManagerApp:
     def _drop_screen(self, disp: int) -> Screen | None:
         """Close the screen of a display and return it, with the place it had.
 
-        When the tunnel is gone it is of no use: TightVNC does not reconnect, it would only leave an
-        error to dismiss by hand.
+        When the tunnel is gone it is of no use: it does not reconnect, and TightVNC would leave an error
+        to dismiss by hand.
         """
         screen = self._screen(disp)
         self.screens.pop(disp, None)
         if screen:
-            screen.place = screen.place or window_place(screen.proc.pid)
+            screen.place = screen.place or system.window_place(screen.proc.pid)
             screen.proc.kill()
         return screen
 
     def _can_open(self, disp: int) -> bool:
         """Is there what it takes to open this display, with or without compression?"""
+        libraries = "" if not video_libraries_missing() else (
+            f" two Python libraries. Install them with:\n\n{system.PIP} install av pygame-ce\n\n"
+            "The program in a single file already has them inside.")
+        if libraries and not TIGHTVNC:
+            messagebox.showerror(APP_NAME, "Showing the displays needs" + libraries, parent=self.master)
+            return False
         if self.compressed(disp):
             problem = ""
-            if video_libraries_missing():
-                problem = ("Compression needs two Python libraries. Install them with:\n\n"
-                           "py -m pip install av pygame-ce\n\nThe .exe already has them inside.")
+            if libraries:
+                problem = "Compression needs" + libraries
             elif disp in self.foreign:
                 problem = (f"Tunnel :{disp} was opened by another program. Compression also needs the SSH "
                            "connection: to use it, close that tunnel first.")
@@ -2291,14 +2113,14 @@ class TunnelManagerApp:
                                        parent=self.master):
                 return False
             self.set_compression(disp, False)
-        if not find_tool(VIEWER, self.settings):
+        if TIGHTVNC and not find_tool(VIEWER, self.settings):
             self.open_setup()
             return False
         return True
 
     def open_screen(self, disp: int) -> None:
         screen = self._screen(disp)
-        if screen and (focus_window_of(screen.proc.pid) or time.monotonic() - screen.started < self.START_TIME):
+        if screen and (system.focus_window_of(screen.proc.pid) or time.monotonic() - screen.started < self.START_TIME):
             return
         self._drop_screen(disp)
         self.scan_ports()
@@ -2319,16 +2141,17 @@ class TunnelManagerApp:
         settings, compressed = self.settings, self.compressed(disp)
         profile = PROFILES.get(settings["profile"], PROFILES["slow"])
         try:
-            if compressed:
-                host, port = self.sessions[disp].endpoint
-                proc = subprocess.Popen(video_command({
+            if compressed or not TIGHTVNC:
+                options = {
                     "disp": disp, "vnc_port": port_for(disp), "name": settings["names"].get(str(disp), ""),
-                    "plink": self.sessions[disp].plink, "host": host, "port": port,
-                    "host_key": settings["host_keys"].get(host_id(), ""),
+                    "compressed": compressed, "profile": settings["profile"],
                     "user": settings.login()[0], "users": settings.users(), "settings": str(settings.path),
-                    "mbit": profile.mbit, "quality": profile.quality,
-                    "fullscreen": settings["fullscreen"], "view_only": settings["view_only"],
-                }), creationflags=CREATE_NO_WINDOW)
+                    "fullscreen": settings["fullscreen"], "view_only": settings["view_only"], "fit": settings["fit"]}
+                if compressed:              # it needs an SSH connection of its own
+                    host, port = self.sessions[disp].endpoint
+                    options.update(plink=self.sessions[disp].plink, host=host, port=port,
+                                   host_key=settings["host_keys"].get(host_id(), ""))
+                proc = subprocess.Popen(video_command(options), **system.POPEN, **system.own_copy())
                 self.job.add(proc)
             else:
                 viewer = find_tool(VIEWER, settings)
@@ -2360,7 +2183,7 @@ class TunnelManagerApp:
         """Put the windows of screens opened again back where they were."""
         now = time.monotonic()
         for screen in (s for s in self.screens.values() if s.place):
-            if set_window_place(screen.proc.pid, *screen.place):
+            if system.set_window_place(screen.proc.pid, *screen.place):
                 screen.placed = screen.placed or now
             # TightVNC resizes its window by itself just after opening it: keep at it for a second.
             if now - screen.started > 20 or screen.placed and now - screen.placed > 1:
@@ -2426,7 +2249,7 @@ class TunnelManagerApp:
             if st.code == "key_unknown":
                 accepted = messagebox.askyesno(
                     APP_NAME,
-                    f"This is the first time this PC connects to {REMOTE_HOST}.\n\n"
+                    f"This is the first time this PC connects to {SERVER.host}.\n\n"
                     f"The server shows this fingerprint:\n\n{st.fingerprint}\n\n"
                     "If you can, compare it with the one seen by a colleague who is already connected, "
                     "or with the one printed on the server by\n"
@@ -2484,7 +2307,7 @@ class TunnelManagerApp:
         if messagebox.askokcancel(
                 APP_NAME,
                 f"{why}\n\n"
-                "I open RustDesk, which speaks the language of your Windows:\n"
+                "I open RustDesk, which speaks the language of this PC:\n"
                 "1. Click the blue Login button in the middle of its window. If there is none: "
                 "menu \u2261, Settings, Account, then Login (if it says Logout, click that first).\n"
                 "2. Click Continue with Google, GitHub or Microsoft.\n"
@@ -2527,7 +2350,7 @@ class TunnelManagerApp:
     # ── log ──
     def log(self, text: str) -> None:
         line = f"{time.strftime('%H:%M:%S')} {text}"
-        for secret in (RUSTDESK_PASS, SSH_PASS, self.settings.login()[1]):
+        for secret in (SERVER.rustdesk_password, SERVER.password, self.settings.login()[1]):
             if secret:
                 line = line.replace(secret, "********")
         self.log_lines.append(line)
@@ -2553,7 +2376,7 @@ class TunnelManagerApp:
             self.log_button.configure(text="Show log")
         self._later("window", 800, self._save_window)
         self._fit()
-        if master.state() == "normal":      # when maximized the room is already there
+        if window_state(master) == "normal":        # when maximized the room is already there
             height = self.height_without_log
             if self.log_open:
                 height = min(max(height, master.winfo_reqheight()), master.winfo_screenheight() - self.px(80))
@@ -2607,69 +2430,6 @@ class TunnelManagerApp:
         self.master.destroy()
 
 
-def winget_path() -> str:
-    """winget, or an empty string if this PC does not have it."""
-    alias = os.path.join(os.environ.get("LOCALAPPDATA", ""), r"Microsoft\WindowsApps\winget.exe")
-    return alias if os.path.lexists(alias) else (shutil.which("winget") or "")
-
-
-def install_command(tool: Tool) -> list[str]:
-    return [winget_path(), "install", *tool.winget, "--exact", "--source", "winget", "--silent", "--no-upgrade",
-            "--accept-package-agreements", "--accept-source-agreements", "--disable-interactivity"]
-
-
-def is_registered(name: str) -> bool:
-    """Is the program listed among the installed ones, even if its file cannot be found?"""
-    uninstall = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"
-    for view in (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
-        try:
-            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, uninstall, 0, winreg.KEY_READ | view) as key:
-                for i in range(winreg.QueryInfoKey(key)[0]):
-                    sub = winreg.EnumKey(key, i)
-                    if name.lower() in _registry_value(key, sub, "DisplayName").lower():
-                        return True
-        except OSError:
-            continue
-    return False
-
-
-def install_tool(tool: Tool, log) -> str:
-    """Install the program with winget. Returns the explanation of the error, or ""."""
-    if tool is VIEWER and is_registered("TightVNC"):
-        # Installing again with only the viewer would remove the server from those who use it.
-        return ("it appears to be installed, but tvnviewer.exe cannot be found. Use "
-                "\"Choose the file…\", or add the Viewer with TightVNC's installer.")
-    try:
-        proc = subprocess.Popen(install_command(tool), stdin=subprocess.DEVNULL,
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                creationflags=CREATE_NO_WINDOW)
-    except OSError as exc:
-        return f"winget could not be started ({exc})."
-    for raw in proc.stdout:
-        # Progress bars use block characters and carriage returns: they are skipped.
-        line = raw.decode("utf-8", "replace").split("\r")[-1].strip()
-        if re.search(r"\w{2}", line) and not re.search(r"[█▒]", line):
-            log(line)
-    code = proc.wait() & 0xFFFFFFFF
-    if not code:
-        return ""
-    return INSTALL_ERRORS.get(code, f"winget stopped with error 0x{code:08X}. "
-                                    "The details are in the log.")
-
-
-_CANCELLED = "installation cancelled."
-_BLOCKED = "the rules of this PC do not allow the installation: ask its administrator."
-_OFFLINE = "it could not be downloaded: check your Internet connection."
-INSTALL_ERRORS = {
-    0x8A15010C: _CANCELLED, 0x800704C7: _CANCELLED,
-    0x8A15003A: _BLOCKED, 0x8A15010F: _BLOCKED,
-    0x8A150008: _OFFLINE, 0x8A150045: _OFFLINE, 0x8A15000F: _OFFLINE, 0x8A150107: _OFFLINE,
-    0x8A150102: "Windows is already installing something else: try again in a few minutes.",
-    0x8A15010A: "the PC has to be restarted first.",
-    0x8A150010: "there is no version suitable for this PC.",
-}
-
-
 # ───────────────────────── Guided setup ─────────────────────────
 class UserWindow(tk.Toplevel):
     """Asks which user name to use on the server: one of the known ones, or a new one."""
@@ -2710,7 +2470,7 @@ class UserWindow(tk.Toplevel):
         self.update_idletasks()
         x = app.master.winfo_rootx() + (app.master.winfo_width() - self.winfo_reqwidth()) // 2
         self.geometry(f"+{max(x, self.winfo_vrootx())}+{app.master.winfo_rooty() + px(60)}")
-        self.grab_set()
+        make_modal(self)
         (self.entry if adding else self.go_on).focus_set()
 
     def accept(self) -> None:
@@ -2750,7 +2510,7 @@ class SetupWindow(tk.Toplevel):
         self.update_idletasks()
         x = app.master.winfo_rootx() + (app.master.winfo_width() - self.winfo_reqwidth()) // 2
         self.geometry(f"+{max(x, self.winfo_vrootx())}+{app.master.winfo_rooty() + app.px(40)}")
-        self.grab_set()
+        make_modal(self)
         self.focus_set()
 
     def _build(self) -> None:
@@ -2762,18 +2522,26 @@ class SetupWindow(tk.Toplevel):
         self.intro = ttk.Label(outer, wraplength=px(520), justify="left")
         self.intro.grid(row=1, column=0, sticky="w", pady=(px(4), px(12)))
 
-        self.cards = {}
-        for i, tool in enumerate(TOOLS):
+        def new_card(row: int, title: str, purpose: str) -> tuple[ttk.Frame, ttk.Label]:
             border = ttk.Frame(outer, style="Border.TFrame", padding=1)
-            border.grid(row=2 + i, column=0, sticky="ew", pady=(0, px(8)))
+            border.grid(row=row, column=0, sticky="ew", pady=(0, px(8)))
             border.columnconfigure(0, weight=1)
             card = ttk.Frame(border, style="Card.TFrame", padding=px(12))
             card.grid(sticky="ew")
             card.columnconfigure(0, weight=1)
-            ttk.Label(card, text=tool.title, style="Name.TLabel").grid(row=0, column=0, sticky="w")
-            ttk.Label(card, text=tool.purpose, style="Card.TLabel").grid(row=1, column=0, sticky="w")
+            ttk.Label(card, text=title, style="Name.TLabel").grid(row=0, column=0, sticky="w")
+            ttk.Label(card, text=purpose, style="Card.TLabel").grid(row=1, column=0, sticky="w")
             state = ttk.Label(card, style="Status.TLabel", wraplength=px(330), justify="left")
             state.grid(row=2, column=0, sticky="w", pady=(px(4), 0))
+            return card, state
+
+        card, self.server_state = new_card(2, "The server's data",
+                                           "Its address and passwords, in a file you were given.")
+        self.server_pick = ttk.Button(card, text="Choose the file…", command=self.pick_server)
+        self.server_pick.grid(row=0, column=1, rowspan=3, padx=(px(12), 0))
+        self.cards = {}
+        for i, tool in enumerate(TOOLS):
+            card, state = new_card(3 + i, tool.title, tool.purpose)
             site = ttk.Button(card, text="Official site", command=lambda t=tool: webbrowser.open(t.site))
             site.grid(row=0, column=1, rowspan=3, padx=(px(12), px(6)))
             pick = ttk.Button(card, text="Choose the file…", command=lambda t=tool: self.pick(t))
@@ -2800,28 +2568,40 @@ class SetupWindow(tk.Toplevel):
     def refresh(self) -> None:
         missing = self.missing()
         self.progress_text.configure(text="")
+        saved = self.app.settings["server"]
+        self.server_state.configure(
+            style="Status.TLabel" if SERVER.host else "Error.TLabel",
+            text="Remembered: the file is no longer needed."
+            if SERVER.host else "What was saved cannot be read any more: choose the file again."
+            if saved else f"Missing. The file is usually called {CONNECTION_FILE.name}.")
         for tool in TOOLS:
             state, _ = self.cards[tool.exe]
             path = find_tool(tool, self.app.settings)
+            included = f"Version {RUSTDESK_VERSION if tool is RUSTDESK else version_text(path)}, " \
+                       "included in this program: nothing to install."
             if path and tool is RUSTDESK:
-                version = f"Version {version_text(path)}\n{path}" if version_text(path) else \
-                    f"Version {RUSTDESK_VERSION}, included in this program: nothing to install."
+                version = f"Version {version_text(path)}\n{path}" if version_text(path) else included
                 state.configure(style="Status.TLabel", text=version + (
                     "\nSigned in." if self.app.route.rustdesk.token() else
                     "\nNot signed in yet: I open it when the server asks for it."))
             elif path:
-                state.configure(text=f"Version {version_text(path) or 'unknown'}\n{path}",
-                                style="Status.TLabel")
+                state.configure(text=included if getattr(sys, "frozen", False) and APP_DIR in Path(path).parents
+                                else f"Version {version_text(path) or 'unknown'}\n{path}", style="Status.TLabel")
             else:
                 state.configure(text="Missing on this PC.", style="Error.TLabel")
-        if not missing:
+        if not SERVER.host:
+            self.headline.configure(text="Which server?")
+            self.intro.configure(text="Choose the file with the server's data, just this once: I remember what is "
+                                      "inside.")
+            self.main.configure(text="Choose the file…", command=self.pick_server, state="normal")
+        elif not missing:
             self.headline.configure(text="Everything is in place")
-            self.intro.configure(text="The programs needed to connect are here.")
+            self.intro.configure(text="What is needed to connect is here.")
             self.main.configure(text="Close", command=self.close, state="normal")
         else:
             names = " and ".join(t.title for t in missing)
             self.headline.configure(text="Something is missing")
-            if winget_path():
+            if system.winget_path():
                 self.intro.configure(
                     text=f"Connecting requires {names}. I can download and install what is missing with "
                          "winget, the Windows package manager. "
@@ -2830,15 +2610,24 @@ class SetupWindow(tk.Toplevel):
                 self.main.configure(text="Install what is missing", command=self.install, state="normal")
             else:
                 self.intro.configure(
-                    text=f"Connecting requires {names}. This PC does not have winget, so I cannot install "
-                         "it from here: download it from the official site, install it and press "
-                         "Check again.")
+                    text=f"Connecting requires {names}. {system.INSTALL_BY_HAND}, then press Check again.")
                 self.main.configure(text="Open the site", state="normal",
                                     command=lambda: [webbrowser.open(t.site) for t in missing])
 
+    def pick_server(self) -> None:
+        path = filedialog.askopenfilename(parent=self, title="Where is the file with the server's data?",
+                                          filetypes=[("JSON", "*.json"), ("All files", "*")])
+        if not path:
+            return
+        try:
+            self.app.use_server(Server.read(path))
+        except ValueError as exc:
+            messagebox.showerror("The server's data", str(exc), parent=self)
+        self.refresh()
+
     def pick(self, tool: Tool) -> None:
         path = filedialog.askopenfilename(parent=self, title=f"Where is {tool.exe}?",
-                                          filetypes=[(tool.exe, tool.exe), ("Programs", "*.exe")])
+                                          filetypes=[(tool.exe, tool.exe), *system.PROGRAM_FILES])
         if not path:
             return
         if os.path.basename(path).lower() != tool.exe:
@@ -2849,7 +2638,7 @@ class SetupWindow(tk.Toplevel):
 
     def install(self) -> None:
         self.busy = True
-        for button in (self.main, self.again, *(pick for _, pick in self.cards.values())):
+        for button in (self.main, self.again, self.server_pick, *(pick for _, pick in self.cards.values())):
             button.configure(state="disabled")
         self.progress.grid()
         self.progress.start(12)
@@ -2860,7 +2649,7 @@ class SetupWindow(tk.Toplevel):
         errors = []
         for tool in tools:
             self.messages.put(("text", f"Installing {tool.title}… it may take a few minutes."))
-            error = install_tool(tool, lambda line: self.messages.put(("log", line)))
+            error = system.install_tool(tool, lambda line: self.messages.put(("log", line)))
             # All that counts is whether the program is there now: winget's codes are not enough.
             if not find_tool(tool, self.app.settings):
                 errors.append(f"{tool.title}: {error or 'installed, but it cannot be found. Choose the file.'}")
@@ -2885,7 +2674,7 @@ class SetupWindow(tk.Toplevel):
         self.busy = False
         self.progress.stop()
         self.progress.grid_remove()
-        for button in (self.again, *(pick for _, pick in self.cards.values())):
+        for button in (self.again, self.server_pick, *(pick for _, pick in self.cards.values())):
             button.configure(state="normal")
         self.refresh()
         self.progress_text.configure(text="\n".join(errors))
@@ -2902,21 +2691,10 @@ class SetupWindow(tk.Toplevel):
 def main() -> None:
     if sys.argv[1:2] == ["--video"]:
         sys.exit(run_video(json.loads(sys.argv[2])))
-    _kernel32.CreateMutexW(None, False, r"Local\VncTunnelManager")
-    ERROR_ALREADY_EXISTS = 183
-    if ctypes.get_last_error() == ERROR_ALREADY_EXISTS:
-        window = _user32.FindWindowW("TkTopLevel", APP_NAME)
-        if window:
-            focus_window(window)
-            return
-    try:
-        ctypes.windll.shcore.SetProcessDpiAwareness(1)      # sharp text on scaled monitors
-    except (AttributeError, OSError):
-        pass
-    if getattr(sys, "frozen", False):
-        # In the .exe, Windows would make plink and TightVNC look for DLLs in the program too.
-        _kernel32.SetDllDirectoryW(None)
-    root = tk.Tk()
+    if not system.only_instance(APP_NAME):
+        return
+    system.prepare_process(video=False)
+    root = tk.Tk(className=system.WINDOW_CLASS)
     app = TunnelManagerApp(root)
     root.report_callback_exception = lambda *error: app.log(
         "internal error: " + "".join(traceback.format_exception(*error)).strip())
@@ -2927,5 +2705,5 @@ if __name__ == "__main__":
     try:
         main()
     except Exception:           # started without a console: otherwise it would vanish silently
-        ctypes.windll.user32.MessageBoxW(None, traceback.format_exc(), APP_NAME, 0x10)
+        system.show_error(APP_NAME, traceback.format_exc())
         raise

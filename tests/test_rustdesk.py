@@ -5,7 +5,6 @@ The fake SSH server "does not answer directly": the only way there is through Ru
 import os
 import shutil
 import socket
-import subprocess
 import tempfile
 import threading
 import time
@@ -14,12 +13,14 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from desktop import WINDOWS, close, listening, shown
 from fake_rustdesk_peer import FakeRustDeskPeer
 from test_tunnel import (PLINK, VIEWER, FakeSSHServer, FakeVncServer, app, collect, free_port,
                          tearDownModule)  # noqa: F401
+from test_window import video_command
 
-BUNDLE = app.APP_DIR / "tools" / f"rustdesk-{app.RUSTDESK_VERSION}.zip"
-SSH_HERE = ("127.0.0.1", 22022)         # where the fake server says it has SSH
+BUNDLE = app.TOOLS_DIR / app.system.RUSTDESK_ARCHIVE.format(app.RUSTDESK_VERSION)
+SSH_HERE = ("127.0.0.1", 40022)         # where the fake server says it has SSH
 
 
 # The shape of what RustDesk's public server answers to whoever has not signed in.
@@ -78,6 +79,7 @@ class SavedFile(unittest.TestCase):
         for text, shown in (
                 ("The connection is not allowed.\n\nOnly inside one city.\n\nBye.", "connect: Only inside one city[.]$"),
                 ("Host sconosciuto. (os error 11001)", "11001[)][.] Check your Internet connection[.]$"),
+                ("failed to lookup address information: Name or service not known", "Internet connection[.]$"),
                 ("Failed to connect to rs-ny.example.com:21116: deadline has elapsed", "Check your Internet"),
                 ("ID does not exist", "does not know the ID"),
                 ("Remote desktop is offline", "not online in RustDesk")):
@@ -91,8 +93,9 @@ class SavedFile(unittest.TestCase):
         self.assertIsNone(app.Route._explain("INFO new connection from 127.0.0.1:5\n"))
 
     def test_reads_the_log_of_a_rustdesk_opened_by_the_user_too(self):
-        with tempfile.TemporaryDirectory() as home, mock.patch.object(app, "RUSTDESK_DIR", Path(home)):
-            rustdesk = app.RustDesk(app.ChildJob())
+        with tempfile.TemporaryDirectory() as home, mock.patch.object(app, "RUSTDESK_DIR", Path(home)), \
+                mock.patch.object(app.system, "RUSTDESK_LOGS", "log"):
+            rustdesk = app.RustDesk(app.system.ChildJob())
             self.assertEqual(rustdesk.new_log(), "")
             (Path(home) / "log" / "flutter_ffi").mkdir(parents=True)
             (Path(home) / "log" / "server").mkdir()
@@ -110,11 +113,12 @@ class SavedFile(unittest.TestCase):
 
     def test_private_rustdesk_server_on_this_pc_is_bypassed(self):
         with tempfile.TemporaryDirectory() as home, mock.patch.object(app, "RUSTDESK_DIR", Path(home)), \
-                mock.patch.object(app, "RUSTDESK_ID", "123456789"):
-            rustdesk = app.RustDesk(app.ChildJob())
+                mock.patch.object(app.SERVER, "rustdesk_id", "123456789"):
+            rustdesk = app.RustDesk(app.system.ChildJob())
             self.assertEqual(rustdesk._peer_file().name, "123456789.toml")
-            (Path(home) / "config").mkdir()
-            (Path(home) / "config" / "RustDesk2.toml").write_text(
+            config = Path(home) / app.system.RUSTDESK_CONFIG
+            config.mkdir(exist_ok=True)
+            (config / "RustDesk2.toml").write_text(
                 "[options]\ncustom-rendezvous-server = 'rd.example.com'\n")
             self.assertEqual(rustdesk._peer_file().name, "123456789@public.toml")
 
@@ -123,25 +127,32 @@ class SavedFile(unittest.TestCase):
 class ThroughRustDesk(unittest.TestCase):
     def setUp(self):
         collect()
-        if app._user32.FindWindowW(app.RustDesk.MAIN_WINDOW, "RustDesk"):
+        if app.system.RUSTDESK_HANDS_OVER and app.system.find_window(app.RustDesk.MAIN_WINDOW, "RustDesk"):
             self.skipTest("close RustDesk to run these tests")
         self.home = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.home, ignore_errors=True)
-        for folder in ("AppData/Local", "AppData/Roaming/RustDesk/config", "Desktop", "Documents"):
+        for folder in ("AppData/Local", "Desktop", "Documents"):
             os.makedirs(os.path.join(self.home, folder))
-        self.config = Path(self.home) / "AppData/Roaming/RustDesk/config"
+        rustdesk = Path(self.home) / ("AppData/Roaming/RustDesk" if WINDOWS else ".config/rustdesk")
+        self.config = rustdesk / app.system.RUSTDESK_CONFIG
+        self.config.mkdir(parents=True)
         (self.config / "RustDesk_local.toml").write_text("[options]\nenable-check-update = 'N'\n")
-        self.vnc = FakeVncServer(password=app.SSH_PASS[:8]).start()
+        self.vnc = FakeVncServer(password=app.SERVER.password[:8]).start()
         self.addCleanup(self.vnc.stop)
         self.ports = {d: free_port() for d in app.DISPLAYS}
         self.server = FakeSSHServer(forward_map={p: self.vnc.port for p in self.ports.values()}).start()
         self.addCleanup(self.server.stop)
         self.peer = self.new_peer({SSH_HERE: ("127.0.0.1", self.server.port)})
-        # USERPROFILE moves RustDesk's folders too: the real ones are left alone.
-        self.patch(os, "environ", {**os.environ, "USERPROFILE": self.home})
-        self.patch(app, "RUSTDESK_DIR", self.config.parent)
-        self.patch(app, "RUSTDESK_ID", f"127.0.0.1:{self.peer.port}")
-        self.patch(app, "SSH_PORT", free_port())            # nobody answers here
+        # This moves RustDesk's folders too: the real ones are left alone.
+        home = mock.patch.dict(os.environ, {"USERPROFILE" if WINDOWS else "HOME": self.home})
+        home.start()
+        self.addCleanup(home.stop)
+        self.patch(app, "RUSTDESK_DIR", rustdesk)
+        if not WINDOWS:
+            self.patch(app.system, "RUSTDESK_LOGS", Path(self.home) / ".local/share/logs/RustDesk")
+        self.patch(app, "video_command", video_command)
+        self.patch(app.SERVER, "rustdesk_id", f"127.0.0.1:{self.peer.port}")
+        self.patch(app.SERVER, "ssh_port", free_port())            # nobody answers here
         self.patch(app, "port_for", self.ports.get)
         self.patch(app.Route, "DIRECT_TIMEOUT", 1)
 
@@ -157,7 +168,7 @@ class ThroughRustDesk(unittest.TestCase):
         self.addCleanup(self.close)
 
     def new_peer(self, targets, **kw):
-        peer = FakeRustDeskPeer(app.RUSTDESK_PASS, targets=targets, **kw).start()
+        peer = FakeRustDeskPeer(app.SERVER.rustdesk_password, targets=targets, **kw).start()
         self.addCleanup(peer.stop)
         return peer
 
@@ -188,8 +199,11 @@ class ThroughRustDesk(unittest.TestCase):
         return self.window.status[disp].state
 
     def visible_windows(self):
-        return [title for hwnd, _, title in app.windows_of(self.rustdesk.proc.pid)
-                if app._user32.IsWindowVisible(hwnd)]
+        return [title for _, _, title in shown(self.login().pid)]
+
+    def login(self):
+        """The RustDesk with the window to sign in. On Linux it is not the one with the tunnels."""
+        return self.rustdesk.signing or self.rustdesk.proc
 
     def forwards(self):
         return app.read_forwards(self.rustdesk._peer_file().read_text(encoding="utf-8"))[0]
@@ -206,19 +220,16 @@ class ThroughRustDesk(unittest.TestCase):
         self.assertIn("through RustDesk", self.window.address.cget("text"))
         self.assertTrue(self.window.rustdesk_button.winfo_ismapped())
         # No ports open to the network: RustDesk listens only on 127.0.0.1.
-        netstat = subprocess.run([r"C:\Windows\System32\netstat.exe", "-ano", "-p", "TCP"],
-                                 capture_output=True, text=True, errors="replace").stdout
-        listening = [line.split()[1] for line in netstat.splitlines()
-                     if line.split()[-1:] == [str(first.pid)] and "0.0.0.0:0" in line]
-        self.assertTrue(listening)
-        self.assertTrue(all(a.startswith("127.0.0.1:") for a in listening), listening)
+        addresses = listening(first.pid)
+        self.assertTrue(addresses)
+        self.assertTrue(all(a.startswith("127.0.0.1:") for a in addresses), addresses)
 
         self.window.stop_all()                          # without tunnels RustDesk is no longer needed
         self.until(lambda: first.poll() is not None)
         self.until(lambda: not self.window.rustdesk_button.winfo_ismapped())
 
     def test_direct_connection_does_not_start_rustdesk(self):
-        app.SSH_PORT = self.server.port
+        app.SERVER.ssh_port = self.server.port
         self.settings["host_keys"] = {app.host_id(): self.server.fingerprint}
         self.window.open_tunnel(101)
         self.until(lambda: self.state() == app.OPEN)
@@ -300,8 +311,8 @@ class ThroughRustDesk(unittest.TestCase):
         self.patch(app.Route, "_through", through)
         self.patch(app.messagebox, "askokcancel", lambda *a, **k: True)
         self.window.open_tunnel(101)
-        self.until(lambda: self.window.route.signing_in and self.rustdesk.proc
-                   and any(app.APP_NAME in t for t in self.visible_windows()))
+        title = f"RustDesk ({app.APP_NAME})" if WINDOWS else "RustDesk"
+        self.until(lambda: self.window.route.signing_in and self.login() and title in self.visible_windows())
         self.until(lambda: not any("Port Forward" in t for t in self.visible_windows()))
         local = self.config / "RustDesk_local.toml"
 
@@ -344,7 +355,7 @@ class ThroughRustDesk(unittest.TestCase):
         self.assertIn("peer-tab-index = '3'", local.read_text(encoding="utf-8"))
         self.assertIn("Login button", app.messagebox.askokcancel.call_args.args[1])
         self.assertEqual(self.peer.count("login"), 0)       # no attempts while the user signs in
-        self.rustdesk.proc.kill()
+        self.login().kill()
         self.until(lambda: not self.window.login_open)
         text = local.read_text(encoding="utf-8")
         self.assertIn("peer-tab-index = '1'", text)
@@ -366,6 +377,7 @@ class ThroughRustDesk(unittest.TestCase):
         self.assertEqual(app.messagebox.askokcancel.call_count, 1)
         self.until(lambda: self.rustdesk.proc is None)
 
+    @unittest.skipUnless(app.system.RUSTDESK_HANDS_OVER, "only on Windows theirs does the work of ours")
     def test_the_users_own_rustdesk_is_not_signed_in(self):
         self.refuse_like_the_public_server()
         self.patch(app.RustDesk, "ours", lambda _self: False)
@@ -419,12 +431,12 @@ class ThroughRustDesk(unittest.TestCase):
         self.refuse_login_until(lambda: done)
         self.window.rows[101].screen.invoke()
         self.until(lambda: self.window.route.signing_in and self.rustdesk.visible(app.RustDesk.MAIN_WINDOW))
-        signing_in = self.rustdesk.proc
+        signing_in = self.login()
         self.window.open_tunnel(102)
         self.until(lambda: "signing in" in self.window.status[102].detail)
         self.assertEqual(self.window.rustdesk_button.cget("text"), "Show RustDesk")
         self.window._rescan()
-        self.assertIs(self.rustdesk.proc, signing_in)
+        self.assertIs(self.login(), signing_in)
         self.assertIsNone(signing_in.poll())
         done.append(1)
         self.patch(app.RustDesk, "token", lambda _self: "new")
@@ -437,9 +449,8 @@ class ThroughRustDesk(unittest.TestCase):
         self.window.rows[101].screen.invoke()
         self.until(lambda: self.window.route.signing_in and self.rustdesk.visible(app.RustDesk.MAIN_WINDOW))
         time.sleep(1)                                   # RustDesk is still arranging its windows
-        WM_CLOSE = 0x0010
         for hwnd in self.rustdesk._windows(app.RustDesk.MAIN_WINDOW):
-            app._user32.PostMessageW(app.wintypes.HWND(hwnd), WM_CLOSE, 0, 0)
+            close(hwnd)
         self.until(lambda: not self.window.login_open, timeout=8)
         self.assertEqual((self.state(), self.window.open_next), (app.FAILED, {}))
         self.assertIn("closed before the sign-in was finished", self.window.status[101].detail)
@@ -517,7 +528,7 @@ class ThroughRustDesk(unittest.TestCase):
         self.assertEqual(relay.count("connected"), 0)
         self.window.close_tunnel(101)
         self.until(lambda: self.rustdesk.proc is None)
-        self.patch(app, "process_path", lambda pid: r"C:\x\rustdesk.exe")
+        self.patch(app.system, "process_path", lambda pid: os.path.join("x", app.RUSTDESK.exe))
         self.window.open_tunnel(102)
         self.until(lambda: self.state(102) == app.OPEN)
         self.assertEqual(self.window.sessions[102].endpoint, ("127.0.0.1", relay.port))
@@ -530,17 +541,17 @@ class ThroughRustDesk(unittest.TestCase):
         path.write_text(app.write_forwards("", [mine]), encoding="utf-8")
         self.rustdesk._prepare()
         self.assertNotIn(mine, self.forwards())
-        app.RustDesk(app.ChildJob())                    # the program starts again
+        app.RustDesk(app.system.ChildJob())                    # the program starts again
         self.assertIn(mine, self.forwards())
         self.assertFalse(self.rustdesk._aside_file().exists())
 
     def test_tunnels_left_in_the_users_rustdesk_are_found_again(self):
         self.rustdesk._prepare()
-        ports, again = self.rustdesk.ports, app.RustDesk(app.ChildJob())
-        with mock.patch.object(app, "listening_ports", lambda: dict.fromkeys(ports, 7)):
-            with mock.patch.object(app, "process_path", lambda pid: r"C:\x\other.exe"):
+        ports, again = self.rustdesk.ports, app.RustDesk(app.system.ChildJob())
+        with mock.patch.object(app.system, "listening_ports", lambda ports=None: dict.fromkeys(ports, 7)):
+            with mock.patch.object(app.system, "process_path", lambda pid: os.path.join("x", "other.exe")):
                 self.assertFalse(again._adopt())
-            with mock.patch.object(app, "process_path", lambda pid: r"C:\x\RustDesk.exe"):
+            with mock.patch.object(app.system, "process_path", lambda pid: os.path.join("x", app.RUSTDESK.exe.upper())):
                 self.assertTrue(again._adopt())
         self.assertEqual(again.ports, ports)
 
@@ -548,9 +559,10 @@ class ThroughRustDesk(unittest.TestCase):
         self.patch(app, "DATA_DIR", Path(self.home) / "data")
         (app.DATA_DIR / "rustdesk-cut-short").mkdir(parents=True)
         program = Path(app.rustdesk_program())
-        (program.parent / "librustdesk.dll").unlink()
+        lost = program.parent / ("librustdesk.dll" if WINDOWS else "rustdesk")
+        lost.unlink()
         self.assertEqual(Path(app.rustdesk_program()), program)
-        self.assertTrue((program.parent / "librustdesk.dll").is_file())
+        self.assertTrue(lost.is_file())
         self.assertEqual([p.name for p in app.DATA_DIR.iterdir()], [program.parent.name])
 
     def test_cancelled_login_leaves_nothing_running(self):

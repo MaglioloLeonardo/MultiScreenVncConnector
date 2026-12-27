@@ -1,0 +1,8 @@
+{
+    "host": "server.example.com",
+    "ssh_port": 22,
+    "users": ["anna", "bob"],
+    "password": "the SSH password",
+    "rustdesk_id": "123456789",
+    "rustdesk_password": "the permanent password of RustDesk on the server"
+}

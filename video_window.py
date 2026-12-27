@@ -1,7 +1,9 @@
-"""Compression: the whole remote display as one H.264 stream, made by the server's graphics card.
+"""The window of a remote display.
 
-The stream travels in an SSH session of its own. Mouse, keyboard and clipboard go to the VNC server,
-through the tunnel that is already open.
+With compression the whole display is one H.264 stream, made by the server's graphics card, which
+travels in an SSH session of its own. Without it, the images come from the VNC server: see
+rfb_images.py. Either way mouse, keyboard and clipboard go to the VNC server, through the tunnel that
+is already open.
 
 It needs PyAV and pygame-ce, which are already inside the .exe.
 """
@@ -13,6 +15,7 @@ import queue
 import re
 import socket
 import struct
+import sys
 import threading
 import time
 from dataclasses import dataclass
@@ -20,6 +23,7 @@ from dataclasses import dataclass
 FPS = 30                # frames per second
 KEY_SECONDS = 10        # time between complete frames; 0 = all complete, much more bandwidth
 DROP_WAIT = 5           # seconds the window waits to be closed by the program when the tunnel drops
+STALL = 30              # seconds without a byte in the middle of an image: the connection is lost
 
 
 class VideoError(Exception):
@@ -38,6 +42,9 @@ class VideoOptions:
     view_only: bool = False
     user: str = ""      # who logs in on the server
     users: tuple[str, ...] = ()     # the other user names the program can log in with
+    images: tuple[int, int] | None = None   # without compression: levels of zlib and JPEG, from 0 to 9
+    fit: bool = True    # False = the display at its full size, even when it is larger than the window
+    icon: tuple = ()    # of the window, 32 by 32: colours and corners of its rectangles
 
 
 # ───────────────────────── Command run on the server ─────────────────────────
@@ -122,7 +129,7 @@ def video_script(options: VideoOptions, remote_port: int, width: int, height: in
     )
 
 
-# ───────────────────────── VNC: mouse, keyboard and clipboard only ─────────────────────────
+# ───────────────────────── VNC: mouse, keyboard, clipboard, images ─────────────────────────
 def _table(text):
     return [int(n) - 1 for n in text.split()]
 
@@ -176,15 +183,17 @@ def des_encrypt(key: bytes, block: bytes) -> bytes:
 
 
 class RfbInput:
-    """Minimal VNC client: it never asks for images, it only sends input."""
+    """Minimal VNC client: it sends input and asks for images only if told how (`levels`)."""
 
-    def __init__(self, port: int, password: str, on_clipboard, on_close):
+    def __init__(self, port: int, password: str, on_clipboard, on_close, levels=None, on_image=None):
         self.password, self.on_clipboard, self.on_close = password, on_clipboard, on_close
+        self.levels, self.on_image = levels, on_image
+        self.images, self.asked = None, 0.0
         try:
             self.sock = socket.create_connection(("127.0.0.1", port), 10)
             self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             self.handshake()
-            self.sock.settimeout(None)
+            self.sock.settimeout(STALL if levels else None)
         except (OSError, EOFError) as exc:
             raise VideoError(f"The VNC server does not answer through the tunnel (port {port}): "
                              f"the display may be off.\n\n{exc}") from exc
@@ -239,13 +248,40 @@ class RfbInput:
         self.width, self.height = struct.unpack("!HH", self.recv(4))
         self.pixel_bytes = self.recv(16)[0] // 8
         self.recv(struct.unpack("!I", self.recv(4))[0])
-        self.sock.sendall(struct.pack("!BxHi", 2, 1, 0))    # Raw only
+        if self.levels:
+            from rfb_images import Images, setup_messages
+            self.images = Images(self.recv, self.width, self.height)
+            self.sock.sendall(setup_messages(*self.levels))
+            self.ask_image(whole=True)
+        else:
+            self.sock.sendall(struct.pack("!BxHi", 2, 1, 0))    # Raw only
+
+    def ask_image(self, whole: bool = False) -> None:
+        """The server answers when something has changed, with all the changes up to then. By asking again
+        only after the answer, and not too often, a slow PC or line skips changes instead of lagging."""
+        time.sleep(max(0, self.asked + 1 / FPS - time.monotonic()))
+        self.asked = time.monotonic()
+        self.send(struct.pack("!BBHHHH", 3, not whole, 0, 0, self.images.width, self.images.height))
+
+    def next_message(self) -> int:
+        """Kind of the next message. There is none for hours if nothing changes on the display."""
+        while True:
+            try:
+                return self.recv(1)[0]
+            except socket.timeout:
+                pass
 
     def reader(self) -> None:
+        error = None
         try:
             while True:
-                kind = self.recv(1)[0]
-                if kind == 0:               # images nobody asked for: thrown away
+                kind = self.next_message()
+                if kind == 0 and self.images:
+                    size = self.images.width, self.images.height
+                    self.images.update()
+                    self.on_image()
+                    self.ask_image(whole=size != (self.images.width, self.images.height))
+                elif kind == 0:             # images nobody asked for: thrown away
                     for _ in range(struct.unpack("!xH", self.recv(3))[0]):
                         _, _, w, h, _ = struct.unpack("!HHHHi", self.recv(12))
                         self.recv(w * h * self.pixel_bytes)
@@ -259,7 +295,9 @@ class RfbInput:
                     break
         except (OSError, EOFError):
             pass
-        self.on_close()
+        except VideoError as exc:
+            error = exc
+        self.on_close(error)
 
     def send(self, data: bytes) -> None:
         try:
@@ -300,6 +338,12 @@ class VideoWindow:
 
     def __init__(self, options: VideoOptions, remote_port: int, start_stream):
         os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
+        if sys.platform == "linux":
+            # X11 even where there is Wayland, as for the main window: without this, SDL can also end up
+            # drawing a window nobody sees. And no OpenGL to show the picture: it is slower on a PC
+            # without a graphics card, and it depends on the drivers installed there.
+            os.environ.setdefault("SDL_VIDEODRIVER", "x11")
+            os.environ.setdefault("SDL_FRAMEBUFFER_ACCELERATION", "0")
         import av
         import pygame
         self.av, self.pg = av, pygame
@@ -314,7 +358,7 @@ class VideoWindow:
         self.frames = self.bytes = 0
         self.encoder = None
         self.notes = collections.deque(maxlen=20)
-        self.message = "Starting the video..."
+        self.message = "Waiting for the image..." if options.images else "Starting the video..."
         self.message_until = float("inf")
         self.ending = None          # (when, error to show or None) once a connection is lost
         self.buttons = 0
@@ -322,7 +366,8 @@ class VideoWindow:
         self.down = {}              # pressed keys: scancode -> keysym
         self.last_clip = None
         self.full = options.fullscreen
-        self.view = (0, 0, 1, 1)    # area of the video inside the window
+        self.view = (0, 0, 1, 1)    # area of the video, relative to the window
+        self.cursor = None          # the last one received from the server
         self.events: queue.Queue = queue.Queue()
         self.wake = None
 
@@ -330,17 +375,22 @@ class VideoWindow:
     def run(self) -> None:
         pg = self.pg
         self.rfb = RfbInput(self.options.vnc_port, self.options.password,
-                            lambda text: self.post("clip", text), lambda: self.post("vnc_closed"))
-        self.width, self.height = self.rfb.width & ~1, self.rfb.height & ~1     # H.264 wants even sizes
+                            lambda text: self.post("clip", text), lambda error: self.post("vnc_closed", error),
+                            self.options.images, self.new_image)
+        self.width, self.height = self.rfb.width, self.rfb.height
+        if not self.options.images:
+            self.width, self.height = self.width & ~1, self.height & ~1         # H.264 wants even sizes
         try:
             pg.display.init()
             pg.font.init()
             self.wake = pg.event.custom_type()
             self.font = pg.font.Font(None, 24)
+            self.set_icon()
             self.open_window()
             pg.key.set_repeat(400, 33)
             pg.key.start_text_input()
-            self.open_stream()
+            if not self.options.images:
+                self.open_stream()
             self.loop()
         finally:
             self.release_keys()
@@ -360,22 +410,35 @@ class VideoWindow:
         self.err_thread.start()
         threading.Thread(target=self.read_video, daemon=True).start()
 
+    def set_icon(self) -> None:
+        if self.options.icon:
+            icon = self.pg.Surface((32, 32), self.pg.SRCALPHA)
+            for color, (x0, y0, x1, y1) in self.options.icon:
+                icon.fill(color, (x0, y0, x1 - x0, y1 - y0))
+            self.pg.display.set_icon(icon)
+
     def open_window(self) -> None:
         pg = self.pg
         if self.full:
             self.screen = pg.display.set_mode((0, 0), pg.FULLSCREEN)
         else:
             sw, sh = pg.display.get_desktop_sizes()[0]
-            k = min(1, sw * 0.95 / self.width, sh * 0.88 / self.height)
-            self.screen = pg.display.set_mode((int(self.width * k), int(self.height * k)), pg.RESIZABLE)
+            sw, sh = sw * 0.95, sh * 0.88
+            k = min(1, sw / self.width, sh / self.height) if self.options.fit else 1
+            size = int(min(self.width * k, sw)), int(min(self.height * k, sh))
+            self.screen = pg.display.set_mode(size, pg.RESIZABLE)
+            if self.screen.get_size() != size:      # X11 may ignore it once, on leaving full screen
+                pg.event.pump()
+                self.screen = pg.display.set_mode(size, pg.RESIZABLE)
         self.set_title()
 
     def set_title(self, extra: str = "") -> None:
         names = {None: "starting", "nvenc": "NVIDIA GPU", "vaapi": "GPU (VAAPI)", "cpu": "CPU, no GPU available"}
         name = f" {self.options.name}" if self.options.name else ""
         extra = (f" as {self.user}" if self.user != self.options.user else "") + extra
-        self.pg.display.set_caption(f"Display :{self.options.disp}{name} - {self.width}x{self.height} - "
-                                    f"{names.get(self.encoder, self.encoder)}{extra}")
+        if not self.options.images:
+            extra = f" - {names.get(self.encoder, self.encoder)}{extra}"
+        self.pg.display.set_caption(f"Display :{self.options.disp}{name} - {self.width}x{self.height}{extra}")
 
     # ── other threads ──
     def post(self, kind: str, value=None) -> None:
@@ -433,6 +496,12 @@ class VideoWindow:
         if wake:                    # if the window is slow, frames are skipped
             self.post("frame")
 
+    def new_image(self) -> None:
+        with self.lock:
+            wake, self.pending = not self.pending, True
+        if wake:
+            self.post("frame")
+
     # ── main loop ──
     def loop(self) -> None:
         pg = self.pg
@@ -453,7 +522,7 @@ class VideoWindow:
                     redraw = True
                 self.on_input(e)
             if motion is not None:
-                self.point(motion)
+                redraw |= self.point(motion)
             while True:
                 try:
                     kind, value = self.events.get_nowait()
@@ -480,10 +549,12 @@ class VideoWindow:
         if kind == "frame":
             if self.message_until == float("inf"):
                 self.message = None
+            if self.options.images:
+                self.follow_server()
         elif kind == "clip":
             self.last_clip = value
             try:
-                self.pg.scrap.put_text(value.replace("\n", "\r\n"))
+                self.pg.scrap.put_text(value.replace("\n", os.linesep))
             except self.pg.error:
                 pass
         elif kind == "encoder":
@@ -500,7 +571,7 @@ class VideoWindow:
         elif kind == "vnc_closed":
             # Tunnel or display closed. If the line dropped, the program closes this window and
             # opens it again when the tunnel is back: it only has to find it still here.
-            self.ending = time.monotonic() + DROP_WAIT, None
+            self.ending = (time.monotonic(), value) if value else (time.monotonic() + DROP_WAIT, None)
             self.message, self.message_until = "Connection lost.", float("inf")
         elif kind == "video_closed" and not self.ending:
             self.err_thread.join(timeout=1)
@@ -527,16 +598,38 @@ class VideoWindow:
             self.message, self.message_until = detail, float("inf")
         return True
 
+    def follow_server(self) -> None:
+        """Without compression the server can change the size of the display and the shape of the mouse."""
+        pg, images = self.pg, self.rfb.images
+        if (images.width, images.height) != (self.width, self.height):
+            self.width, self.height = images.width, images.height
+            self.open_window()
+        if images.cursor is not self.cursor:
+            self.cursor = images.cursor
+            shape, spot = self.cursor
+            pg.mouse.set_visible(shape is not None)
+            if shape is not None:
+                pg.mouse.set_cursor(spot, shape)
+
+    def lay_out(self, mouse) -> None:
+        window = self.pg.display.get_surface().get_size()
+        k = min(window[0] / self.width, window[1] / self.height) if self.options.fit else 1
+        size = max(2, round(self.width * k)), max(2, round(self.height * k))
+        # A display larger than the window moves with the mouse: on the edge of the window there is
+        # always the edge of the display.
+        x, y = ((s - n) // 2 if n <= s else round((s - n) * min(max(m / (s - 1), 0), 1))
+                for s, n, m in zip(window, size, mouse))
+        self.view = (x, y, *size)
+
     def paint(self) -> None:
         with self.lock:
             frame, self.pending = self.frame, False
         self.screen = self.pg.display.get_surface()
-        sw, sh = self.screen.get_size()
-        k = min(sw / self.width, sh / self.height)
-        w, h = max(2, round(self.width * k)), max(2, round(self.height * k))
-        x, y = (sw - w) // 2, (sh - h) // 2
-        self.view = (x, y, w, h)
-        if frame is not None:
+        self.lay_out(self.pg.mouse.get_pos())
+        x, y, w, h = self.view
+        if self.rfb.images:
+            self.paint_images()
+        elif frame is not None:
             rgb = frame.reformat(width=w, height=h, format="rgb24")
             plane = rgb.planes[0]
             image = self.pg.image.frombuffer(memoryview(plane), (w, h), "RGB", plane.line_size)
@@ -549,14 +642,35 @@ class VideoWindow:
             self.screen.blit(self.font.render(self.message, True, "white", "black"), (10, 10))
         self.pg.display.flip()
 
+    def paint_images(self) -> None:
+        pg, images, (x, y, w, h) = self.pg, self.rfb.images, self.view
+        if x > 0 or y > 0:
+            self.screen.fill("black")
+        with images.lock:
+            size = images.surface.get_size()
+            if size == (w, h):
+                self.screen.blit(images.surface, (x, y))
+                return
+            # PyAV scales better and faster than pygame. It works on a copy, so that images keep arriving.
+            frame = self.av.VideoFrame(*size, "bgr0")
+            plane = frame.planes[0]
+            pg.image.frombuffer(memoryview(plane), size, "BGRA", plane.line_size).blit(images.surface, (0, 0))
+        plane = frame.reformat(width=w, height=h, format="rgb24", threads=2).planes[0]
+        self.screen.blit(pg.image.frombuffer(memoryview(plane), (w, h), "RGB", plane.line_size), (x, y))
+
     # ── mouse and keyboard ──
-    def point(self, pos) -> None:
+    def point(self, pos) -> bool:
+        """Tell the server where the mouse is. Returns whether the picture has to move with it."""
+        before = self.view
+        if not self.options.fit:
+            self.lay_out(pos)
         x, y, w, h = self.view
         px = int((pos[0] - x) * self.width / w)
         py = int((pos[1] - y) * self.height / h)
         self.pos = (min(max(px, 0), self.width - 1), min(max(py, 0), self.height - 1))
         if not self.options.view_only:
             self.rfb.pointer(*self.pos, self.buttons)
+        return self.view != before
 
     def on_input(self, e) -> None:
         pg = self.pg
@@ -595,7 +709,7 @@ class VideoWindow:
             self.rfb.pointer(*self.pos, self.buttons)
 
     def is_shortcut(self, mods: int) -> bool:
-        """Ctrl or Alt pressed, but not AltGr (which Windows sees as Ctrl+Alt)."""
+        """Ctrl or Alt pressed, but not AltGr (Windows sees it as Ctrl+Alt, Linux as a key of its own)."""
         pg = self.pg
         if mods & (pg.KMOD_RALT | pg.KMOD_MODE):
             return False
@@ -607,8 +721,8 @@ class VideoWindow:
         if sym is None and not e.mod & pg.KMOD_NUM:
             sym = KEYPAD_KEYS.get(pg.key.name(e.key))
         if sym is None:
-            # Ordinary characters come from TEXTINPUT, already translated by the Windows keyboard
-            # layout. Only shortcuts (Ctrl+C...) are left here.
+            # Ordinary characters come from TEXTINPUT, already translated by the keyboard layout of
+            # this computer. Only shortcuts (Ctrl+C...) are left here.
             if not self.is_shortcut(e.mod) or not 32 <= e.key < 0x110000:
                 return
             ch = chr(e.key)

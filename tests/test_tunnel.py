@@ -12,15 +12,16 @@ import os
 import socket
 import subprocess
 import sys
+import stat
 import tempfile
 import time
 import unittest
-import winreg
 from unittest import mock
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+from desktop import WINDOWS, forget_putty_session       # noqa: E402
 from fake_ssh_server import FakeSSHServer       # noqa: E402
 from fake_vnc_server import FakeVncServer       # noqa: E402
 
@@ -38,25 +39,25 @@ app = load_app()
 # Tk's objects may only be freed by the main thread. Python frees them in whatever thread happens
 # to be running, which would freeze a fake server for seconds: so `collect` does it between tests.
 gc.disable()
-ORIGINAL = {name: getattr(app, name) for name in
-            ("REMOTE_HOST", "SSH_PORT", "SSH_USER", "SSH_USERS", "TVNVIEWER", "DISPLAYS")}
+ORIGINAL = {name: getattr(app, name) for name in ("TVNVIEWER", "DISPLAYS")}
 NO_SETTINGS = app.Settings(Path(tempfile.gettempdir()) / "vtm-none.json")
 PLINK = app.find_tool(app.PLINK, NO_SETTINGS)
-VIEWER = app.find_tool(app.VIEWER, NO_SETTINGS)
+# Without TightVNC the displays are shown by the program itself, which needs PyAV and pygame-ce.
+VIEWER = app.find_tool(app.VIEWER, NO_SETTINGS) if app.TIGHTVNC else not app.video_libraries_missing()
 
-app.REMOTE_HOST, app.SSH_USER, app.SSH_PASS = "127.0.0.1", "tester", "not-a-secret"
-app.SSH_USERS = ("tester", "dalton")
-# Without an ID the way through RustDesk is off: no test can call the real server.
-app.RUSTDESK_ID, app.RUSTDESK_PASS = "", "r?d!-$@*?(=~)12"      # signs that travel badly in an address
-app.RUSTDESK_TARGETS = (("127.0.0.1", 22022), ("127.0.0.1", 22))
+# Made-up data, and no look at the file next to the program: no test can call the real server.
+app.CONNECTION_FILE = Path(tempfile.gettempdir()) / "vtm-none.json"
+# Without an ID the way through RustDesk is off. The password has signs that travel badly in an address.
+app.SERVER.take(app.Server("127.0.0.1", 22, ("tester", "dalton"), "not-a-secret", "", "r?d!-$@*?(=~)12"))
+ORIGINAL_TARGETS = app.Server.targets
+app.Server.targets = lambda self: (("127.0.0.1", 40022), ("127.0.0.1", 22))
+if not WINDOWS:
+    app.system._keyring_failed = True           # leaves alone the keyring of the desktop
 app.PUTTY_SESSION = "VncTunnelManagerTest"      # leaves alone the session the program uses
 
 
 def tearDownModule():
-    try:
-        winreg.DeleteKey(winreg.HKEY_CURRENT_USER, rf"{app.PUTTY_SESSIONS}\{app.PUTTY_SESSION}")
-    except OSError:
-        pass
+    forget_putty_session(app.PUTTY_SESSION)
 
 
 def collect() -> None:
@@ -75,11 +76,11 @@ class Tunnel:
     def __init__(self, server, key=None, reconnect=True, port=None, previous=None):
         self.events = queue.Queue()
         self.log = []
-        app.SSH_PORT = server.port
+        app.SERVER.ssh_port = server.port
         self.session = app.Session(
             101, PLINK, host_key=lambda: server.fingerprint if key is None else key,
             auto_reconnect=lambda: reconnect, post=lambda _s, kind, value: self.events.put((kind, value)),
-            job=app.ChildJob(), previous=previous)
+            job=app.system.ChildJob(), previous=previous)
         self.session.port = port or free_port()
         server.forward_map.setdefault(self.session.port, free_port())
         self.port = self.session.port
@@ -117,10 +118,10 @@ class RealPlink(unittest.TestCase):
     def test_opens_and_frees_the_port(self):
         t = self.tunnel()
         t.wait(app.OPEN)
-        self.assertIn(t.port, app.listening_ports())
+        self.assertIn(t.port, app.system.listening_ports())
         t.stop()
         self.assertFalse(t.session.alive())
-        self.assertNotIn(t.port, app.listening_ports())
+        self.assertNotIn(t.port, app.system.listening_ports())
 
     def test_unknown_host_key_reports_the_fingerprint(self):
         st = self.tunnel(key="").wait(app.FAILED)
@@ -190,7 +191,7 @@ class RealPlink(unittest.TestCase):
         before = set(Path(tempfile.gettempdir()).glob("vtm-*"))
         t = self.tunnel()
         t.wait(app.OPEN)
-        self.assertNotIn(app.SSH_PASS, " ".join(t.session._proc.args))
+        self.assertNotIn(app.SERVER.password, " ".join(t.session._proc.args))
         self.assertLessEqual(set(Path(tempfile.gettempdir()).glob("vtm-*")), before)
 
     def test_keepalives_are_sent(self):
@@ -201,9 +202,9 @@ class RealPlink(unittest.TestCase):
         time.sleep(3.5)
         self.assertGreaterEqual(self.server.count("ignore") - before, 2)
 
-    @unittest.skipUnless(VIEWER, "TightVNC Viewer is not installed")
+    @unittest.skipUnless(WINDOWS and VIEWER, "TightVNC Viewer is not installed")
     def test_real_viewer_through_the_tunnel(self):
-        with FakeVncServer(password=app.SSH_PASS[:8]) as vnc, tempfile.TemporaryDirectory() as home:
+        with FakeVncServer(password=app.SERVER.password[:8]) as vnc, tempfile.TemporaryDirectory() as home:
             port = free_port()
             self.server.forward_map[port] = vnc.port
             t = self.tunnel(port=port)
@@ -238,6 +239,9 @@ class Messages(unittest.TestCase):
         for lines, code in (
                 (("Unable to open connection:", "Host does not exist"), "dns"),
                 (("Unable to open connection:", "Host not found"), "dns"),
+                (("FATAL ERROR: Temporary failure in name resolution",), "dns"),        # Linux
+                (("FATAL ERROR: Name or service not known",), "dns"),
+                (("FATAL ERROR: Network error: Broken pipe",), "dropped"),
                 (("FATAL ERROR: Network error: No route to host",), "network"),
                 (("FATAL ERROR: Network error: Host is down",), "network"),
                 (("FATAL ERROR: Network error: Connection refused",), "refused"),
@@ -271,9 +275,9 @@ class SavedSettings(unittest.TestCase):
     def test_everything_survives_a_restart(self):
         changes = {"profile": "fast", "view_only": True, "fullscreen": True, "fit": False,
                    "auto_reconnect": False, "names": {"101": "Office"}, "compression": {"102": False},
-                   "user": "anna", "users": ["anna"], "passwords": {"anna": app.encrypt("hers")},
+                   "user": "anna", "users": ["anna"], "passwords": {"anna": app.system.encrypt("anna", "hers")},
                    "window": {"place": "+10+20", "log": True}, "host_keys": {"a:1": "SHA256:x"},
-                   "plink_path": r"C:\p.exe", "viewer_path": r"C:\v.exe"}
+                   "server": {"host": "a", "users": ["b"]}, "plink_path": r"C:\p.exe", "viewer_path": r"C:\v.exe"}
         self.assertEqual(set(changes), set(app.Settings.DEFAULTS))      # none forgotten here
         for key, value in changes.items():
             self.settings[key] = value
@@ -281,11 +285,14 @@ class SavedSettings(unittest.TestCase):
         self.assertEqual(app.Settings(self.path).login(), ("anna", "hers"))
 
     def test_other_password_is_not_readable_in_the_file(self):
-        self.settings["passwords"] = {"dalton": app.encrypt("pässword-of-dalton")}
+        self.settings["passwords"] = {"dalton": app.system.encrypt("dalton", "pässword-of-dalton")}
         text = self.path.read_text(encoding="utf-8")
-        self.assertNotIn("word-of-dalton", text)
+        if text.count("plain:"):        # no keyring on this Linux: the file is for this account only
+            self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), 0o600)
+        else:
+            self.assertNotIn("word-of-dalton", text)
         self.assertEqual(app.Settings(self.path).password("dalton"), "pässword-of-dalton")
-        self.assertEqual(app.Settings(self.path).password("tester"), app.SSH_PASS)
+        self.assertEqual(app.Settings(self.path).password("tester"), app.SERVER.password)
 
     def test_damaged_file_falls_back_to_the_usual_values(self):
         self.path.parent.mkdir()
@@ -293,9 +300,9 @@ class SavedSettings(unittest.TestCase):
                      '"passwords": {"ok": "not base64!"}, "window": []}'):
             self.path.write_text(text, encoding="utf-8")
             settings = app.Settings(self.path)
-            self.assertEqual((settings.user(), settings.login()), ("", ("tester", app.SSH_PASS)))
+            self.assertEqual((settings.user(), settings.login()), ("", ("tester", app.SERVER.password)))
             self.assertEqual((settings["compression"], settings["window"]), ({}, {}))
-            self.assertEqual(settings.password("ok"), app.SSH_PASS)
+            self.assertEqual(settings.password("ok"), app.SERVER.password)
         self.assertEqual(settings.users(), ["tester", "dalton", "ok"])
 
     def test_failed_save_is_noticed(self):
@@ -306,12 +313,10 @@ class SavedSettings(unittest.TestCase):
 
 
 class Unchanged(unittest.TestCase):
-    """Connection parameters and ports must stay the same as ever."""
+    """Displays and ports must stay the same as ever."""
 
     def test_connection(self):
         self.assertEqual(ORIGINAL, {
-            "REMOTE_HOST": "server.example.com", "SSH_PORT": 22022, "SSH_USER": "anna",
-            "SSH_USERS": ("anna", "bob"),
             "TVNVIEWER": r"C:\Program Files\TightVNC\tvnviewer.exe",
             "DISPLAYS": [101, 102, 103, 104, 105]})
         self.assertEqual([app.port_for(d) for d in ORIGINAL["DISPLAYS"]], [6001, 6002, 6003, 6004, 6005])

@@ -1,11 +1,44 @@
 # VNC Tunnel Manager
 
-Opens the SSH tunnels to the server and shows its displays `:101`–`:105`.
+Opens the SSH tunnels to the server and shows its displays `:101`–`:105`. For Windows and Linux.
 
-## Starting
+The program is a single file for each system. Download it from the
+[latest release](https://github.com/MaglioloLeonardo/MultiScreenVncConnector/releases/latest):
+`VNC.Tunnel.Manager.exe` for Windows, `vnc-tunnel-manager` for Linux. Neither of them knows the server: the
+address and the passwords are in a separate file.
 
-Double-click **`VNC Tunnel Manager.exe`**. To use it on another PC, copy that one file.
-The repository does not contain it: see "Running the code instead of the exe" to build it.
+## The file with the server's data
+
+It is called **`connection.json`** and whoever runs the server gives it to you. The program asks for it the first
+time, just once: **Choose the file…**. It also takes it by itself if it finds it in its own folder. It remembers
+what is inside, with the passwords encrypted, so then you can delete the file or keep it somewhere safe.
+
+If the address or a password changes, load the new file from **Required programs…**, under "The server's data".
+
+This is what it looks like (`connection.example.json`):
+
+```json
+{
+    "host": "server.example.com",
+    "ssh_port": 22,
+    "users": ["anna", "bob"],
+    "password": "the SSH password",
+    "rustdesk_id": "123456789",
+    "rustdesk_password": "the permanent password of RustDesk on the server"
+}
+```
+
+- `users`: the user names the program suggests, the usual one first. Others can be added in the window.
+- `password`: every user starts with this one. Its first 8 characters are also the VNC password of the displays.
+- `rustdesk_id`: empty, or left out, to do without RustDesk. Its password is not the SSH one.
+
+**Whoever has this file can enter the server.** Git ignores it: do not add it to the repository, and do not send it
+together with the program.
+
+## Starting on Windows
+
+Double-click **`VNC Tunnel Manager.exe`** (GitHub puts dots in place of the spaces: the name does not matter). To use
+it on another PC, copy it there with the file of the server's data.
 
 | Needed | If it is missing |
 |---|---|
@@ -17,15 +50,41 @@ The repository does not contain it: see "Running the code instead of the exe" to
 The first time, Windows may show "Windows protected your PC", because the exe has no digital signature:
 "More info", then "Run anyway".
 
+## Starting on Linux
+
+The file is **`vnc-tunnel-manager`**, for 64-bit Intel and AMD PCs with Ubuntu 22.04, Linux Mint 21, Debian 12 or
+later. It also starts on Fedora 43. There is nothing to install: plink, RustDesk and what shows the displays are
+inside.
+
+After copying it to a PC, allow it to run, once. From a terminal in its folder:
+
+```
+chmod +x vnc-tunnel-manager
+./vnc-tunnel-manager
+```
+
+or with the mouse: right-click, Properties, and turn on "Executable as Program" (the words change with the desktop).
+From then on a double click opens it. Keep it on the PC's own disk: many USB sticks do not let programs run.
+
+RustDesk uses some libraries that every normal desktop has. On a reduced system the program says which one is
+missing; this puts them in place: `sudo apt install libgstreamer-plugins-base1.0-0 libgtk-3-0 libegl1`.
+
+It works like the Windows one, except that:
+
+- without compression the display opens in the program's own window, not in TightVNC;
+- the passwords go in the desktop's keyring. Without a keyring they go in the settings file, which
+  only your user can read;
+- signing in to RustDesk opens a second RustDesk window, which closes by itself at the end.
+
 ## User name
 
-The first time you connect, the program asks which user name to use on the server: `anna`, `bob` or
-another one that you type. It remembers the answer. To change it, use the list at the top of the window,
+The first time you connect, the program asks which user name to use on the server: one of those in the
+server's data, or another one that you type. It remembers the answer. To change it, use the list at the top of the window,
 which can also add names, remove the added ones and set a user's password. Changing user reconnects the
 open tunnels.
 
-Every user starts with the password written in the program. If the server refuses it, the program asks for
-the right one and keeps it encrypted: only your Windows account on this PC can read it.
+Every user starts with the password in the server's data. If the server refuses it, the program asks for
+the right one and remembers it. On Windows it is encrypted: only your account on this PC can read it.
 
 ## Opening a display
 
@@ -37,7 +96,7 @@ says how. It is on until you turn it off, and each display remembers its own.
   usable NVIDIA, AMD or Intel card, its processor does the work. The window's title says which one is in
   use, with frames per second and Mbit/s. **Ctrl+Alt+Enter** switches full screen on and off. If the server
   cannot do it, the program says why and offers to open the display without compression.
-- **Off**: TightVNC, with sharp text and little work for the server.
+- **Off**: TightVNC on Windows, the program's own window on Linux, with sharp text and little work for the server.
 
 A virtual display lets only the user who started it capture its image. If the display belongs to another of
 the program's users, compression captures it as that user, with that user's password, and the window's title
@@ -47,7 +106,7 @@ it tells you who.
 **Speed** changes the quality of both. A click on it, or on the switch, also applies to the screens already
 open: they close and reopen in the same place.
 
-| | Compression off (TightVNC) | Compression on |
+| | Compression off | Compression on |
 |---|---|---|
 | Slow line | the original program's options | up to 8 Mbit/s, quality 23 |
 | Normal line | less compression, better image | up to 15 Mbit/s, quality 21 |
@@ -59,7 +118,7 @@ open: they close and reopen in the same place.
 - **⋯** names the display, restarts the tunnel and copies the local address.
 - **View only** sends neither mouse nor keyboard. **Full screen** opens the screens full screen.
 - **Fit to monitor** shrinks displays larger than your monitor. Without it, TightVNC keeps them at
-  full size with scroll bars.
+  full size with scroll bars, and on Linux the picture moves with the mouse.
 - **Show log** holds plink's messages, useful when something goes wrong.
 - If the line drops, the program reconnects and reopens the screens that were open. The checkbox
   "Reconnect by itself if the line drops" turns this off.
@@ -75,14 +134,14 @@ sending the password.
 1. It tries the direct connection, and uses it if the server answers.
 2. If RustDesk already has a tunnel open on local port 2222, opened by you, it uses that one.
 3. Otherwise it starts its own RustDesk, hidden, opens a "TCP tunnel" to the server's ID and sends the
-   same SSH connection through it. It finds the SSH port by itself: 22 first, then 22022.
+   same SSH connection through it. It finds the SSH port by itself: 22 first, then `ssh_port`.
 
 One RustDesk serves all the displays and closes with the last tunnel. Used this way, it does **not** let
 anyone control this PC. If it has to ask you something, its window appears by itself; **Show RustDesk**
 brings it up at any time.
 
 **Signing in to RustDesk.** RustDesk's public servers only let you connect after a free sign-in, once per
-PC. The program says so and opens RustDesk, which speaks the language of your Windows: click the blue Login
+PC. The program says so and opens RustDesk, which speaks the language of your system: click the blue Login
 button in the middle of its window, then Continue with Google, GitHub or Microsoft, and finish in the
 browser. The program then reconnects by itself.
 
@@ -95,39 +154,48 @@ browser. The program then reconnects by itself.
 
 ## Connection parameters
 
-They are at the top of `vnc_tunnel_manager.pyw`, the same as in the original program, plus the suggested
-user names (`SSH_USERS`) and RustDesk's ID (`RUSTDESK_ID`, empty to do without RustDesk).
+Address, SSH port, user names, passwords and RustDesk's ID come from the server's data. The displays and their
+local ports, `6001`–`6005`, are at the top of `vnc_tunnel_manager.pyw`, the same as in the original program.
 
-The two passwords are in `server_passwords.py`, which git ignores, so **a fresh copy of the repository does
-not have it**. Copy `server_passwords.example.py` to that name and write them in. RustDesk's password is not
-the SSH one. After changing any of these, build the exe again.
-
-**The passwords can be read both from that file and from the exe**: whoever gets them can enter the server.
-So git ignores the exe too. Do not add either to the repository.
-While RustDesk is in use, other programs of the same user can read its password too: RustDesk only accepts
-it on its command line.
+While RustDesk is in use, other programs of the same user can read its password: RustDesk only accepts it on its
+command line.
 
 ## What it writes on the PC
 
-- `%APPDATA%\VncTunnelManager\settings.json`: everything you choose, saved at once: user name, compression of
-  each display, speed, checkboxes, names, place and size of the window, whether the log is shown, and the
-  server's fingerprint. The exe cannot write inside itself, so this file is its memory: a new version of
-  the exe finds it there. Delete it to start afresh.
+- `%APPDATA%\VncTunnelManager\settings.json`: the server's data, with the passwords encrypted, and everything
+  you choose, saved at once: user name, compression of each display, speed, checkboxes, names, place and size
+  of the window, whether the log is shown, and the server's fingerprint. The exe cannot write inside itself, so
+  this file is its memory: a new version of the exe finds it there. Delete it to start afresh: the program
+  will ask for the file with the server's data again.
 - `%LOCALAPPDATA%\VncTunnelManager`: RustDesk unpacked, about 80 MB, only if it was needed.
 - `%APPDATA%\RustDesk`: RustDesk's settings, with the tunnels to the server. If you already use RustDesk,
   the rest of your settings stays as it is.
 - A PuTTY session named `VncTunnelManager`: it checks the line every 30 seconds.
 
-## Running the code instead of the exe
+On Linux: `~/.config/VncTunnelManager` (settings), `~/.local/share/VncTunnelManager` (RustDesk unpacked, about
+90 MB, and the PuTTY session) and `~/.config/rustdesk` (RustDesk's settings).
 
-`Start VNC Tunnel Manager.cmd` runs the code with Python 3.9 or later and, if there is none, offers to
+## Running the code
+
+On Windows, `Start VNC Tunnel Manager.cmd` runs the code with Python 3.9 or later and, if there is none, offers to
 install it for your user only. It needs the whole folder. Compression also needs:
 
 ```
 py -m pip install av pygame-ce
 ```
 
-To build the exe again, from this folder:
+On Linux, with Python 3.10 or later. The displays, with or without compression, need PyAV and pygame-ce:
+
+```
+sudo apt install python3-tk python3-venv
+python3 -m venv ~/vtm
+~/vtm/bin/pip install av pygame-ce
+~/vtm/bin/python vnc_tunnel_manager.pyw
+```
+
+## Building the programs
+
+They contain nothing private. The Windows exe, from this folder:
 
 ```
 py -m pip install pyinstaller av pygame-ce
@@ -136,6 +204,15 @@ py -m PyInstaller --onefile --windowed --noupx --noconfirm --name "VNC Tunnel Ma
 
 The `build` folder and the `.spec` file left behind can be deleted.
 
+The Linux program, on Ubuntu 22.04. What is built there also runs on newer systems, not the other way round:
+
+```
+sudo apt install python3-venv python3-tk libpython3.10 binutils
+sh linux/build.sh
+```
+
+It takes plink and RustDesk from `linux/tools`. `linux/build_plink.sh` makes that plink again from PuTTY's source.
+
 ## Tests
 
 ```
@@ -143,11 +220,12 @@ python -m unittest discover -s tests
 ```
 
 They use the real plink, TightVNC and RustDesk against pretend servers on `127.0.0.1`, and never contact
-your server. Close RustDesk before running them. The compression tests are skipped without PyAV
-and pygame-ce.
+your server. On Windows, close RustDesk before running them. The compression tests are skipped without PyAV
+and pygame-ce. On Linux there is also `python3 linux/test_system_linux.py`, which needs Xvfb and openbox.
 
 ## Licences
 
-PuTTY is under the MIT licence. RustDesk 1.5.5 is included unmodified under the AGPL v3. PyAV (with FFmpeg)
+PuTTY is under the MIT licence; the Linux copy of plink has three small changes, written in
+`linux/build_plink.sh`. RustDesk 1.5.5 is included unmodified under the AGPL v3. PyAV (with FFmpeg)
 and pygame-ce (with SDL) are included unmodified under the BSD, GPL/LGPL and LGPL licences. Texts, origin
 and source code: `RUSTDESK-NOTICE.txt` and `VIDEO-NOTICE.txt` in `tools`.

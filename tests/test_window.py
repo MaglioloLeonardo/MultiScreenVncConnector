@@ -1,7 +1,9 @@
 """Tests of the window: the user's clicks, against fake servers on 127.0.0.1."""
+import json
 import os
 import shutil
 import socket
+import sys
 import tempfile
 import time
 import tkinter as tk
@@ -9,7 +11,13 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from desktop import WINDOWS, corner, moved
 from test_tunnel import PLINK, VIEWER, FakeSSHServer, FakeVncServer, app, collect, free_port, tearDownModule  # noqa: F401
+
+
+def video_command(options):
+    """The other process has to use the made-up credentials of the tests too."""
+    return [sys.executable, "-B", str(Path(__file__).with_name("test_video.py")), "--video", json.dumps(options)]
 
 
 @unittest.skipUnless(PLINK and VIEWER, "plink and TightVNC Viewer are needed")
@@ -22,22 +30,21 @@ class Window(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.home, ignore_errors=True)
         for folder in ("AppData/Local", "AppData/Roaming", "Desktop"):
             os.makedirs(os.path.join(self.home, folder))
-        self.vnc = FakeVncServer(password=app.SSH_PASS[:8]).start()
+        self.vnc = FakeVncServer(password=app.SERVER.password[:8]).start()
         self.addCleanup(self.vnc.stop)
         self.ports = {d: free_port() for d in app.DISPLAYS}
         self.server = FakeSSHServer(forward_map={p: self.vnc.port for p in self.ports.values()}).start()
         self.addCleanup(self.server.stop)
-        for target, value in ((app, {"SSH_PORT": self.server.port, "port_for": self.ports.get}),
-                              (os, {"environ": {**os.environ, "USERPROFILE": self.home}})):
-            for name, new in value.items():
-                patch = mock.patch.object(target, name, new)
-                patch.start()
-                self.addCleanup(patch.stop)
+        for patch in (mock.patch.multiple(app, port_for=self.ports.get, video_command=video_command),
+                      mock.patch.object(app.SERVER, "ssh_port", self.server.port),
+                      mock.patch.dict(os.environ, {"USERPROFILE": self.home})):
+            patch.start()
+            self.addCleanup(patch.stop)
 
         self.settings = app.Settings(Path(self.home) / "settings.json")
         self.settings["host_keys"] = {app.host_id(): self.server.fingerprint}
         self.settings["user"] = "tester"
-        # Here only TightVNC: compression is in test_video.py.
+        # Compression is in test_video.py.
         self.settings["compression"] = {str(d): self.COMPRESSION for d in app.DISPLAYS}
         self.root = tk.Tk()
         self.errors = []
@@ -99,21 +106,23 @@ class Window(unittest.TestCase):
         self.window.rows[101].screen.invoke()
         self.until(lambda: self.vnc.clients and self.vnc.clients[0].state == "ready")
         first = self.window.screens[101].proc
-        self.until(lambda: app.window_place(first.pid))
-        kind, place = app.window_place(first.pid)
-        place.normal.left, place.normal.right = place.normal.left + 83, place.normal.right + 83
-        self.assertTrue(app.set_window_place(first.pid, kind, place))
+        self.until(lambda: app.system.window_place(first.pid))
+        kind, place = app.system.window_place(first.pid)
+        place = moved(place, 83)
+        self.assertTrue(app.system.set_window_place(first.pid, kind, place))
         for key in ("fast", "normal"):              # a change of mind opens only the last one
             self.window.speed_buttons[key].invoke()
         self.until(lambda: len(self.vnc.clients) > 1 and self.vnc.clients[1].state == "ready")
         self.assertIsNotNone(first.wait(2))
         screen = self.window.screens[101]
-        self.assertIn("-encoding=tight", screen.proc.args)
-        self.assertIn("-compressionlevel=6", screen.proc.args)
+        if WINDOWS:
+            self.assertIn("-encoding=tight", screen.proc.args)
+            self.assertIn("-compressionlevel=6", screen.proc.args)
+        else:
+            self.assertTrue({6 - 256, 6 - 32} <= set(self.vnc.clients[1].encodings))
         self.assertEqual(app.Settings(self.settings.path)["profile"], "normal")
         self.until(lambda: not screen.place)
-        now = app.window_place(screen.proc.pid)[1].normal
-        self.assertEqual((now.left, now.top), (place.normal.left, place.normal.top))
+        self.assertEqual(corner(app.system.window_place(screen.proc.pid)[1]), corner(place))
         self.assertEqual(self.states()[0], app.OPEN)
 
     def test_speed_changes_only_with_a_click(self):
@@ -183,7 +192,7 @@ class Window(unittest.TestCase):
             self.window._rescan()
             _, text, _, enabled, error = self.window.describe(105)
             self.assertTrue(error and not enabled and "Open screen works" in text)
-            with mock.patch.object(app, "process_path", return_value=r"C:\x\putty.exe"):
+            with mock.patch.object(app.system, "process_path", return_value=os.path.join("x", "putty.exe")):
                 self.assertEqual(self.window.describe(105)[1], "Tunnel already open with putty.exe.")
 
     def test_start_all_and_stop_all(self):
@@ -192,7 +201,7 @@ class Window(unittest.TestCase):
         self.window.stop_all_button.invoke()
         self.assertEqual(self.states(), [app.CLOSED] * 5)
         self.until(lambda: not any(s.alive() for s in self.window.sessions.values()))
-        self.assertFalse(set(self.ports.values()) & set(app.listening_ports()))
+        self.assertFalse(set(self.ports.values()) & set(app.system.listening_ports()))
 
     def test_start_all_stops_at_the_first_refused_password(self):
         self.server.password = "another one"
@@ -206,7 +215,8 @@ class Window(unittest.TestCase):
 
     def restart(self):
         """Close the window and open another with the settings saved on disk."""
-        self.window.quit()
+        with mock.patch.object(app.messagebox, "askokcancel", return_value=True):   # a tunnel may be open
+            self.window.quit()
         self.assertEqual(self.errors, [])
         self.settings = app.Settings(self.settings.path)
         self.root = tk.Tk()
@@ -288,7 +298,7 @@ class Window(unittest.TestCase):
             self.window.start_all_button.invoke()
             self.until(lambda: self.states() == [app.OPEN] * 5)
         self.assertEqual(ask.call_count, 1)
-        self.assertNotIn("of dalton", self.settings.path.read_text() + "\n".join(self.window.log_lines))
+        self.assertNotIn("of dalton", "\n".join(self.window.log_lines))        # the file: see test_tunnel.py
         self.window.stop_all_button.invoke()
         self.restart()
         self.window.open_tunnel(103)
@@ -346,7 +356,7 @@ class Window(unittest.TestCase):
 
     def test_tunnel_opened_elsewhere_can_be_used_and_closed(self):
         other = app.Session(102, PLINK, lambda: self.server.fingerprint, lambda: False,
-                            lambda *_: None, app.ChildJob())
+                            lambda *_: None, app.system.ChildJob())
         other.start()
         self.addCleanup(other.stop)
         self.until(lambda: self.window.scan_ports() or 102 in self.window.foreign)
@@ -355,6 +365,20 @@ class Window(unittest.TestCase):
             self.window.rows[102].tunnel.invoke()
         self.until(lambda: self.window.scan_ports() or 102 not in self.window.foreign)
 
+    @unittest.skipIf(WINDOWS, "only for Linux")
+    def test_setup_says_how_to_install_by_hand(self):
+        self.window.open_setup()
+        setup = self.window.setup
+        self.assertEqual(list(setup.cards), ["plink", "rustdesk"])
+        with mock.patch.object(app, "find_tool", return_value=""):
+            setup.refresh()
+        self.assertIn("putty-tools", setup.intro.cget("text"))
+        self.assertEqual(setup.main.cget("text"), "Open the site")
+        setup.refresh()
+        self.assertEqual(setup.headline.cget("text"), "Everything is in place")
+        setup.close()
+
+    @unittest.skipUnless(WINDOWS, "only for Windows")
     def test_missing_program_opens_the_setup(self):
         find = app.find_tool
         with mock.patch.object(app, "find_tool", lambda t, s: "" if t is app.VIEWER else find(t, s)):
@@ -364,12 +388,12 @@ class Window(unittest.TestCase):
             self.assertEqual(setup.headline.cget("text"), "Something is missing")
             self.assertEqual(setup.main.cget("text"), "Install what is missing")
             # The real installation is replaced: what matters here is what happens next.
-            with mock.patch.object(app, "install_tool", return_value="installation cancelled."):
+            with mock.patch.object(app.system, "install_tool", return_value="installation cancelled."):
                 setup.main.invoke()
                 self.until(lambda: not setup.busy)
             self.assertIn("cancelled", setup.progress_text.cget("text"))
         with mock.patch.object(app, "rustdesk_source", return_value=""), \
-                mock.patch.object(app, "RUSTDESK_ID", "1"):
+                mock.patch.object(app.SERVER, "rustdesk_id", "1"):
             self.assertEqual(app.missing_tools(self.settings), [app.RUSTDESK])
             setup.refresh()
             self.assertIn("Missing", setup.cards["rustdesk.exe"][0].cget("text"))
@@ -388,7 +412,7 @@ class Window(unittest.TestCase):
             self.assertFalse(self.window.closing)
             ask.return_value = True
             self.window.quit()
-        self.assertNotIn(self.ports[104], app.listening_ports())
+        self.assertNotIn(self.ports[104], app.system.listening_ports())
 
 
 if __name__ == "__main__":
