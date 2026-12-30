@@ -1,0 +1,73 @@
+name: Verify public updates 2.1.1
+on:
+  push:
+    branches: [verify/public-updates-2.1.1]
+permissions:
+  contents: read
+jobs:
+  packages:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2022
+            name: Windows
+            binary: dist/VNC.Tunnel.Manager.exe
+          - os: ubuntu-22.04
+            name: Linux
+            binary: vnc-tunnel-manager
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 'b1194b20a50a18912b3be155129429fb99e6309d'
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        if: runner.os == 'Windows'
+        with:
+          python-version: '3.12'
+      - name: Check anonymous public downloads
+        shell: python
+        run: |
+          import os, sys, tempfile
+          from pathlib import Path
+          sys.path.insert(0, os.getcwd())
+          import updater
+          assert not any(os.getenv(k) for k in ("GITHUB_TOKEN", "GH_TOKEN"))
+          updater.VERSION = "0.0.0"
+          with tempfile.TemporaryDirectory() as tmp:
+              folder = Path(tmp)
+              src = updater.latest(frozen=False)
+              updater.download(src, folder / "source.zip")
+              updater.extract_sources(folder / "source.zip", folder / "src", src.version)
+              print("Anonymous pinned source download OK", src.version)
+              release = updater.latest(frozen=True)
+              updater.download(release, folder / "asset")
+              print("Anonymous release download and SHA-256 OK", release.version)
+      - name: Test Windows and build the executable
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          python -m pip install --only-binary=:all: pyinstaller av pygame-ce
+          if ($LASTEXITCODE -ne 0) { throw 'Dependency installation failed' }
+          .\windows\check.ps1
+      - name: Build Linux and run checks
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -eu
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends python3-venv python3-tk libpython3.10 binutils
+          export WORK="$RUNNER_TEMP/packaging"
+          sh linux/build.sh
+          ./vnc-tunnel-manager --check-install 2.1.1
+          export PYTHONPATH="$PWD/tests:$PWD" SDL_VIDEODRIVER=dummy PYGAME_HIDE_SUPPORT_PROMPT=1
+          "$WORK/venv/bin/python" -B -m unittest -v test_windows test_updates test_displays test_tunnel.Messages test_tunnel.SavedSettings test_tunnel.Unchanged test_rustdesk.SavedFile test_connection.File test_images.Decoder test_tunnel.RealPlink.test_opens_and_frees_the_port test_tunnel.RealPlink.test_no_reconnect_when_switched_off
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: VNC-Tunnel-Manager-${{ matrix.name }}-2.1.1
+          path: ${{ matrix.binary }}
+          if-no-files-found: error
+          retention-days: 30
