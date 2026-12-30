@@ -1,42 +1,63 @@
-name: Publish verified 2.1.2 binaries
+name: Verify public installation of 2.1.2
 on:
   push:
     branches: [verify/viewers-2.1.2]
-permissions: {}
+permissions:
+  contents: read
 jobs:
-  publish:
-    if: github.repository == 'MaglioloLeonardo/MultiScreenVncConnector' && github.run_attempt == 1
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      contents: write
-      actions: read
+  public-install:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, ubuntu-22.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 6
     steps:
-      - name: Check the release commit and the tested packages, then publish
-        env:
-          GH_TOKEN: ${{ github.token }}
-          SOURCE: 'dd8a9e1891587961539678bf5238d76d677724bb'
-          BUILD: '52674241062'
-        shell: bash
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 'b1194b20a50a18912b3be155129429fb99e6309d'
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - name: Download and preflight the published release and sources without credentials
+        shell: python
         run: |
-          set -euo pipefail
-          api="repos/$GITHUB_REPOSITORY"
-          test "$(gh api "$api/commits/main" --jq .sha)" = "$SOURCE"
-          test "$(gh api "$api/actions/runs/$BUILD" --jq .conclusion)" = success
-          test "$(gh api "$api/actions/runs/$BUILD" --jq .head_sha)" = '5d84026f675ade79535696014fec892d82411513'
-          test "$(gh api "$api/releases/latest" --jq .tag_name)" = v2.1.1
-          test "$(gh api "$api/git/matching-refs/tags/v2.1.2" --jq 'length')" = 0
-          gh api "$api/actions/artifacts/18209056641/zip" > windows.zip
-          gh api "$api/actions/artifacts/18209970273/zip" > linux.zip
-          echo "de502d176a999b6d8dbae957069d3ba03d83746e7c00f67d16c7232a45fe05ef  windows.zip" | sha256sum --check
-          echo "2d9ff7fca71b49b5268d75b31cf94690d452b89528a3675a365e1ed2daad930f  linux.zip" | sha256sum --check
-          unzip -p windows.zip VNC.Tunnel.Manager.exe > VNC.Tunnel.Manager.exe
-          unzip -p linux.zip vnc-tunnel-manager > vnc-tunnel-manager
-          test -s VNC.Tunnel.Manager.exe && test -s vnc-tunnel-manager
-          sha256sum VNC.Tunnel.Manager.exe vnc-tunnel-manager
-          cat > notes.md <<'END'
-          The **Viewing** list now refreshes every 5 seconds on Windows and Linux. A single SSH request checks all four displays. If a previous check is still running, the next one is skipped.
-
-          The manager also refreshes the list when a screen opens or closes. Existing connection details and preferences are preserved. In version 2.1.1, click **Update…** or restart the manager to install this release.
-          END
-          gh release create v2.1.2 VNC.Tunnel.Manager.exe vnc-tunnel-manager --repo "$GITHUB_REPOSITORY" --target "$SOURCE" --title "VNC Tunnel Manager 2.1.2" --notes-file notes.md --latest
+          import os, sys, tempfile, time
+          from pathlib import Path
+          sys.path.insert(0, os.getcwd())
+          import updater
+          assert not any(os.getenv(k) for k in ("GITHUB_TOKEN", "GH_TOKEN"))
+          installed = updater.VERSION
+          assert installed == "2.1.1"
+          for frozen in (True, False):
+              with tempfile.TemporaryDirectory(prefix="VNC test ") as tmp:
+                  root = Path(tmp).resolve()
+                  binary = "VNC Tunnel Manager.exe" if sys.platform == "win32" else "vnc-tunnel-manager"
+                  target = root / (binary if frozen else updater.ENTRY)
+                  target.write_bytes(b"old")
+                  settings = root / "settings.json"
+                  settings.write_bytes(b'{"profile":"fast"}')
+                  updater.VERSION = installed
+                  for _ in range(6):
+                      update = updater.latest(frozen=frozen)
+                      if update and update.version == "2.1.2":
+                          break
+                      time.sleep(10)
+                  assert update and update.version == "2.1.2"
+                  if frozen:
+                      expected = "e62e039da508670e6215c63c62f06528d800c0c6cbe263f0b3e37d2a1f10a17f" if sys.platform == "win32" else "20b88a7771d85e1ad8136677efe8ef943da29834f6ffbcb2fecc52413df1ba84"
+                      assert update.digest == expected
+                  else:
+                      assert update.path == "/zipball/dd8a9e1891587961539678bf5238d76d677724bb"
+                  plan = updater.prepare(update, target)
+                  assert target.read_bytes() == b"old"
+                  try:
+                      plan.replace()
+                  finally:
+                      plan.discard()
+                  assert target.read_bytes() != b"old"
+                  assert settings.read_bytes() == b'{"profile":"fast"}'
+                  updater.VERSION = "2.1.2"
+                  assert updater.latest(frozen=frozen) is None
+                  print("Stable download, preflight, file replacement and version verified", target.name)
