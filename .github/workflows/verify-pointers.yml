@@ -1,134 +1,46 @@
-name: VNC Tunnel Manager 2.2.1 for Windows and Linux
+name: Publish verified Windows and Linux builds of 2.2.1
 on:
   push:
     branches: [verify/pointers-2.2.1]
-permissions:
-  contents: read
+permissions: {}
 jobs:
-  packages:
-    if: github.repository == 'MaglioloLeonardo/MultiScreenVncConnector'
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: windows-2022
-            name: Windows
-            binary: dist/VNC.Tunnel.Manager.exe
-          - os: ubuntu-22.04
-            name: Linux
-            binary: vnc-tunnel-manager
-    name: ${{ matrix.name }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 12
+  publish:
+    if: github.repository == 'MaglioloLeonardo/MultiScreenVncConnector' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    permissions:
+      contents: write
+      actions: read
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
-        with:
-          ref: '85f3c352c792e5940e8c04f19583150dae4a36a8'
-          persist-credentials: false
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
-        if: runner.os == 'Windows'
-        with:
-          python-version: '3.12'
-      - name: Test Windows and build the executable
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          python -m pip install --only-binary=:all: pyinstaller av pygame-ce
-          if ($LASTEXITCODE -ne 0) { throw 'Dependency installation failed' }
-          .\windows\check.ps1
-      - name: Build Linux and run checks
-        if: runner.os == 'Linux'
+      - name: Verify the tested packages and release commit, then publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE: '85f3c352c792e5940e8c04f19583150dae4a36a8'
+          BUILD: '52827354076'
         shell: bash
         run: |
-          set -eu
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends python3-venv python3-tk libpython3.10 binutils xdotool imagemagick xvfb xauth libxi6 libxtst6 xinput tigervnc-standalone-server
-          export WORK="$RUNNER_TEMP/packaging"
-          sh linux/build.sh
-          ./vnc-tunnel-manager --check-install 2.2.1
-          export PYTHONPATH="$PWD/tests:$PWD" SDL_VIDEODRIVER=dummy PYGAME_HIDE_SUPPORT_PROMPT=1
-          "$WORK/venv/bin/python" -B -m unittest -v test_windows test_updates test_displays test_pointers test_tunnel.Messages test_tunnel.SavedSettings test_tunnel.Unchanged test_rustdesk.SavedFile test_connection.File test_images.Decoder test_tunnel.RealPlink.test_opens_and_frees_the_port test_tunnel.RealPlink.test_no_reconnect_when_switched_off test_tunnel.RealPlink.test_reconnects_after_a_drop
-      - name: Test separate keyboards and simultaneous drags over Xvfb and TigerVNC
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          set -eu
-          export PYTHONPATH="$PWD/tests:$PWD" VTM_TEST_MPX=1
-          xvfb-run -a /usr/bin/python3 -B -m unittest -v test_mpx
-          set -eu
-          d=$(mktemp -d)
-          export HOME="$d" DISPLAY=:4912 XAUTHORITY="$d/.Xauthority"
-          test ! -e /tmp/.X11-unix/X4912
-          touch "$XAUTHORITY"
-          xauth add "$DISPLAY" . "$(mcookie)"
-          Xtigervnc "$DISPLAY" -auth "$XAUTHORITY" -nolisten tcp -localhost -rfbport -1 -geometry 1024x768 -noreset >"$d/test.log" 2>&1 &
-          p=$!
-          trap 'kill "$p" 2>/dev/null || true' EXIT
-          sleep .5
-          if ! kill -0 "$p"; then tail -20 "$d/test.log"; exit 1;fi
-          xinput list
-          /usr/bin/python3 -B -m unittest -v test_mpx
-      - name: Time the UI refresh over SSH to a local test server
-        shell: bash
-        run: |
-          set -eu
-          if [ "$RUNNER_OS" = Linux ]; then
-              run=(xvfb-run -a /usr/bin/python3)
-          else
-              run=(python)
-          fi
-          "${run[@]}" -B - <<'PY'
-          import tempfile, time, sys
-          from pathlib import Path
-          from unittest import mock
-          sys.path.insert(0, "tests")
-          from test_tunnel import app, FakeSSHServer, tearDownModule
+          set -euo pipefail
+          api="repos/$GITHUB_REPOSITORY"
+          test "$(gh api "$api/commits/main" --jq .sha)" = "$SOURCE"
+          test "$(gh api "$api/actions/runs/$BUILD" --jq .conclusion)" = success
+          test "$(gh api "$api/actions/runs/$BUILD" --jq .head_sha)" = '26e94746ad7758b4cee44524a748470211dd17e9'
+          test "$(gh api "$api/releases/latest" --jq .tag_name)" = v2.2.0
+          test "$(gh api "$api/git/matching-refs/tags/v2.2.1" --jq 'length')" = 0
+          gh api "$api/actions/artifacts/18273355340/zip" > windows.zip
+          gh api "$api/actions/artifacts/18273500323/zip" > linux.zip
+          echo "299305695a8bba14c0964e73aa667039aa7028b104a071ef4cc468f763244ce8  windows.zip" | sha256sum --check
+          echo "c0f65997f28dfe6c29879c84a12df943255b6db25a537d64f08a83161014e87c  linux.zip" | sha256sum --check
+          unzip -p windows.zip VNC.Tunnel.Manager.exe > VNC.Tunnel.Manager.exe
+          unzip -p linux.zip vnc-tunnel-manager > vnc-tunnel-manager
+          test -s VNC.Tunnel.Manager.exe && test -s vnc-tunnel-manager
+          sha256sum VNC.Tunnel.Manager.exe vnc-tunnel-manager
+          cat > notes.md <<'END'
+          **Independent pointers** now sends keyboard and mouse events together. Click a window to focus your virtual keyboard. Another participant can type in a separate window while you hold Ctrl or drag.
 
-          checks = []
-          def respond(command, stdout, stderr):
-              assert "/proc/net/tcp" in command
-              checks.append(time.monotonic())
-              if len(checks) == 1:
-                  stdout.write(b"VTM:user 102 alice\nVTM:user 102 bob\n")
-              elif len(checks) == 2:
-                  stdout.write(b"VTM:user 105 bob\n")
-              stdout.write(b"VTM:done\n")
-              return 0
+          - The viewer handles rapid pointer movements, scroll position and shortcuts in order.
+          - Colored arrows have a white outline and compact dark labels. Numbers appear only for duplicate logins.
+          - Both Windows and Linux clients preserve existing settings. The remote Linux desktop needs XInput 2, XTEST and SSH access to the display. The clipboard remains shared. Some programs support only a single focus.
 
-          with tempfile.TemporaryDirectory() as home, FakeSSHServer() as server:
-              server.run_command = respond
-              app.SERVER.ssh_port = server.port
-              settings = app.Settings(Path(home) / "settings.json")
-              settings["host_keys"] = {app.host_id(): server.fingerprint}
-              settings["user"] = "tester"
-              with mock.patch.object(app, "missing_tools", return_value=[]), mock.patch.object(app.TunnelManagerApp, "check_updates"):
-                  root = app.tk.Tk()
-                  win = app.TunnelManagerApp(root, settings)
-                  try:
-                      seen = []
-                      end = time.monotonic() + 14
-                      while time.monotonic() < end:
-                          root.update()
-                          if win.viewers is not None:
-                              labels = tuple(row.viewers.cget("text") for row in win.rows.values())
-                              if not seen or labels != seen[-1]:
-                                  seen.append(labels)
-                              if len(seen) == 3:
-                                  break
-                          time.sleep(0.01)
-                      print("SSH checks",len(checks),"observed rows",seen)
-                      assert len(checks) == 3 and len(seen) == 3
-                      assert "alice, bob" in seen[0][0] and "Nobody" in seen[1][0] and "bob" in seen[1][3]
-                      assert all("Nobody" in value for value in seen[2])
-                      print("Viewer poll interval in seconds", round(checks[2] - checks[1], 3))
-                      assert 4.5 <= checks[2] - checks[1] <= 5.5
-                  finally:
-                      win.quit()
-                      tearDownModule()
-          PY
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
-        with:
-          name: VNC-Tunnel-Manager-${{ matrix.name }}-2.2.1
-          path: ${{ matrix.binary }}
-          if-no-files-found: error
-          retention-days: 30
+          [Setup and compatibility](https://github.com/MaglioloLeonardo/MultiScreenVncConnector/blob/v2.2.1/README.md#using-several-mice-on-the-same-display)
+          END
+          gh release create v2.2.1 VNC.Tunnel.Manager.exe vnc-tunnel-manager --repo "$GITHUB_REPOSITORY" --target "$SOURCE" --title "VNC Tunnel Manager 2.2.1" --notes-file notes.md --latest
