@@ -141,9 +141,10 @@ One account can appear on several displays and several accounts can appear on on
 A tunnel on its own does not count. Two people using the same login appear under one name.
 
 Once you have chosen an account and confirmed the host key, a short SSH command checks all four
-displays at startup, every 60 seconds and after a screen opens or closes. It uses the active SSH
-route, including RustDesk, or tries the direct address if there is no open tunnel. This check
-never starts RustDesk. A refused login pauses checks until you reconnect or change credentials.
+displays at startup, every 5 seconds and after a screen opens or closes. If a check is still
+running, the program skips that interval. It uses the active SSH route, including RustDesk,
+or tries the direct address if there is no open tunnel. This check never starts RustDesk.
+A refused login pauses checks until you reconnect or change credentials.
 
 The Linux server must allow SSH commands and expose the local IPv4 and IPv6 socket tables in
 `/proc/net` to the account. The command uses `awk` and `id` to identify the owners of the
@@ -240,9 +241,9 @@ python3 -m venv ~/vtm
 
 ## Building the programs
 
-For each new version, increase `VERSION` in `version.py` (three numbers, for example `2.1.2`).
+For each new version, increase `VERSION` in `version.py` (three numbers, for example `2.1.3`).
 Push the version change together with the runtime files to `main`. Build both executables from
-that commit and publish a stable release tagged `v2.1.2` with `VNC.Tunnel.Manager.exe` and
+that commit and publish a stable release tagged `v2.1.3` with `VNC.Tunnel.Manager.exe` and
 `vnc-tunnel-manager`. The tag and embedded version must agree. Keep the `--check-install` startup
 check compatible with older updaters.
 

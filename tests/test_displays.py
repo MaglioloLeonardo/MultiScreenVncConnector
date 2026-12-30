@@ -42,6 +42,28 @@ class Viewers(unittest.TestCase):
             self.assertEqual(presence.parse(result.stdout, app.DISPLAYS),
                              {102: ("user-0", "user-1"), 103: (), 104: ("user-1",), 105: ("user-0",)})
 
+    def test_five_second_checks_do_not_overlap(self):
+        win = app.TunnelManagerApp.__new__(app.TunnelManagerApp)
+        win.master = mock.Mock()
+        win.timers = {}
+        win.closing = win.checking_viewers = False
+        win.refused_viewer_key = None
+        win._presence_key = mock.Mock(return_value=("host", "tester", "pinned"))
+        win.settings = mock.Mock()
+        win.status = {102: app.Status(app.OPEN)}
+        win.sessions = {102: SimpleNamespace(plink="plink", endpoint=("127.0.0.1", 46001))}
+        win.render = mock.Mock()
+        with mock.patch.object(app.threading, "Thread") as thread:
+            win._repeat("viewers", win.VIEWERS_MS, win._refresh_viewers)
+            for tick in range(3):
+                delay, callback = win.master.after.call_args.args
+                self.assertEqual(delay, 5000)
+                callback()
+                if tick == 1:  # The first response arrives after the second tick.
+                    thread.return_value.start.assert_called_once()
+                    win._viewers_ready(win._presence_key(), {102: ("tester",)}, False)
+            self.assertEqual(thread.return_value.start.call_count, 2)
+
     def test_pinned_ssh_probe_uses_active_rustdesk_route(self):
         win = app.TunnelManagerApp.__new__(app.TunnelManagerApp)
         win.settings = app.Settings(Path("unused-test-settings.json"))

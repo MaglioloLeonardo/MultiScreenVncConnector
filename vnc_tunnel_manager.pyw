@@ -1521,6 +1521,7 @@ class Row:
 
 class TunnelManagerApp:
     POLL_MS, TICK_MS = 100, 1000
+    VIEWERS_MS = 5_000
     START_TIME = 15             # seconds a screen may take to show its window
     OTHER_TUNNELS = ("putty", "ssh", "rustdesk")    # they open tunnels too, but are not ours to close
 
@@ -1574,7 +1575,7 @@ class TunnelManagerApp:
         self._find_server()
         self._repeat("pump", self.POLL_MS, self._pump)
         self._repeat("tick", self.TICK_MS, self._rescan)
-        self._repeat("viewers", 60_000, self._refresh_viewers)
+        self._repeat("viewers", self.VIEWERS_MS, self._refresh_viewers)
         self._later("check_viewers", 1000, self._refresh_viewers)
         self._later("check_updates", 500, lambda: self.check_updates(manual=False))
         if missing_tools(self.settings) or not SERVER.host:
@@ -2082,7 +2083,7 @@ class TunnelManagerApp:
                 if proc.returncode == 0:
                     result = presence.parse(output.decode("utf-8", "replace"), DISPLAYS)
                 else:
-                    # Do not keep submitting a rejected password every minute.
+                    # Pause polling after a rejected login to avoid repeated attempts.
                     failure = PlinkOutput(0)
                     failure.feed(errors.decode("utf-8", "replace"))
                     refused = failure.verdict().code in ("auth", "key_changed")
