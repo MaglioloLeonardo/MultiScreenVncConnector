@@ -199,6 +199,15 @@ done"""
                 return          # the processes work all the same, they are only not tied to this one
             self._tell("".join(self._added))
 
+    def close(self) -> None:
+        """Reap the watcher once the command it guarded has finished."""
+        with self._lock:
+            if self._watcher is not None:
+                self._watcher.stdin.close()
+                self._watcher.wait()
+                self._watcher = None
+            self._added.clear()
+
     def _tell(self, lines: str) -> bool:
         try:
             self._watcher.stdin.write(lines.encode())

@@ -216,5 +216,8 @@ class Plink(unittest.TestCase):
                 self.assertEqual(received.get(timeout=3), ps.command(prefix, opts.user, session.key, False))
                 self.assertEqual(received.get(timeout=3), b"55 66 1\n")
                 self.assertEqual(events.get(timeout=5)[0], "pointer_error")
+                self.assertTrue(session.remote.stdin.closed)
+                self.assertTrue(session.remote.stdout.closed)
+                self.assertTrue(session.remote._proc.stderr.closed)
             finally:
                 session.close()

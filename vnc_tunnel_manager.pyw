@@ -1282,12 +1282,12 @@ class RemoteCommand:
         if duplex and not options["host_key"]:
             raise OSError("Unverified SSH host")
         self._close_lock = threading.Lock()
-        self._job = system.ChildJob()              # however this process ends, plink ends too
         self._output = PlinkOutput(0)
         login = user, Settings(Path(options["settings"])).password(user)
         self._password_file = write_password_file(options["plink"], login[1])
         if duplex and not self._password_file:
             raise OSError("Independent pointers require plink 0.77 or later")
+        self._job = system.ChildJob()              # however this process ends, plink ends too
         try:
             self._proc = subprocess.Popen(
                 [*ssh_command(options["plink"], options["host"], options["port"], options["host_key"],
@@ -1297,6 +1297,7 @@ class RemoteCommand:
                 **system.POPEN)
         except OSError:
             forget_password_file(self._password_file)
+            self._job.close()
             raise
         self._job.add(self._proc)
         self.stdin = self._proc.stdin
@@ -1305,7 +1306,13 @@ class RemoteCommand:
     def messages(self):
         """The lines the command writes on stderr, without plink's."""
         started = False
-        for raw in self._proc.stderr:
+        while True:
+            try:
+                raw = self._proc.stderr.readline()
+            except (OSError, ValueError):
+                return  # the viewer closed the stream
+            if not raw:
+                return
             forget_password_file(self._password_file)       # plink reads it before writing anything
             line = raw.decode("utf-8", "replace").strip()
             if not started:
@@ -1326,6 +1333,13 @@ class RemoteCommand:
             if self._proc.poll() is None:
                 self._proc.kill()
                 self._proc.wait()
+            self._job.close()
+            for pipe in (self.stdin, self.stdout, self._proc.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass  # the other side may already have hung up
             forget_password_file(self._password_file)
 
 

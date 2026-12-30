@@ -117,6 +117,14 @@ root.mainloop()
         self.expect(one, {"111111111111": ("alice", 110, 130, 0),
                           "222222222222": ("alice", 530, 150, 0)})
 
+    def test_disconnect_releases_held_button(self):
+        events = self.receiver(0)
+        one = self.open("VTM-333333333333-bob")
+        self.move(one, 100, 110, 1)
+        self.assertEqual(events.get(timeout=4), "down 100 110")
+        self.close(one)
+        self.assertEqual(events.get(timeout=4), "up 100 110")
+
     def test_simultaneous_drag_and_disconnect(self):
         def core():
             return subprocess.check_output(["xdotool", "getmouselocation", "--shell"])

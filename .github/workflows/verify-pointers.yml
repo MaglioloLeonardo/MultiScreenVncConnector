@@ -22,7 +22,7 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          ref: 'f24fc12327ce1412d615959cbffdc65c49afbd21'
+          ref: '480a7aeca64e4f2cab42cfc666a9e56a7783ac9f'
           persist-credentials: false
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         if: runner.os == 'Windows'
