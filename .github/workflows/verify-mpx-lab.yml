@@ -13,7 +13,7 @@ jobs:
         run: |
           set -eu
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends xvfb xauth xdotool xinput libxi6 libxtst6 tigervnc-standalone-server
+          sudo apt-get install -y --no-install-recommends xvfb xauth python3-tk xdotool xinput libxi6 libxtst6 tigervnc-standalone-server
           mkdir -p tests
           cat >mpx_server.py <<'PY'
           """Sent over SSH to the Linux X server as a short-lived Python 3 command.
@@ -182,6 +182,8 @@ jobs:
 
 
           def serve(pointers):
+              # A stalled reader must not strand a pressed button or block cleanup.
+              os.set_blocking(1, False)
               pending, previous = b"", None
               now = time.monotonic()
               next_frame = last_report = 0
@@ -190,7 +192,9 @@ jobs:
                   if now >= next_frame:
                       rows = pointers.snapshot()
                       if rows != previous or now - last_report >= 2:
-                          print("VTM:peers", json.dumps(rows), flush=True)
+                          data = ("VTM:peers " + json.dumps(rows) + "\n").encode()
+                          if os.write(1, data) != len(data):
+                              return
                           previous, last_report = rows, now
                       next_frame = now + 0.05
                   if select.select([0], [], [], max(0, next_frame - time.monotonic()))[0]:
@@ -289,6 +293,52 @@ jobs:
               @staticmethod
               def move(proc, x, y, mask):
                   print(x, y, mask, file=proc.stdin, flush=True)
+
+              def receiver(self, x):
+                  """One legacy X11 application per window, each with a separate X connection."""
+                  code = """
+          import sys, tkinter as tk
+          root = tk.Tk()
+          root.overrideredirect(True)
+          root.geometry('300x300+' + sys.argv[1] + '+50')
+          root.bind('<ButtonPress-1>', lambda e: print('down', e.x_root, e.y_root))
+          root.bind('<B1-Motion>', lambda e: print('drag', e.x_root, e.y_root))
+          root.bind('<ButtonRelease-1>', lambda e: print('up', e.x_root, e.y_root))
+          root.update()
+          print('ready')
+          root.mainloop()
+          """
+                  proc = subprocess.Popen([sys.executable, "-u", "-c", code, str(x)],
+                                          stdout=subprocess.PIPE, text=True)
+                  self.addCleanup(proc.stdout.close)
+                  self.addCleanup(proc.wait, 2)
+                  self.addCleanup(proc.terminate)
+                  events = queue.Queue()
+                  threading.Thread(target=lambda: [events.put(line.strip()) for line in proc.stdout], daemon=True).start()
+                  self.assertEqual(events.get(timeout=4), "ready")
+                  return events
+
+              def test_two_applications_receive_clicks_and_drags(self):
+                  left, right = self.receiver(0), self.receiver(400)
+                  one = self.open("VTM-111111111111-alice")
+                  two = self.open("VTM-222222222222-alice")
+                  self.move(one, 100, 110, 1)
+                  self.move(two, 500, 140, 1)
+                  self.assertEqual(left.get(timeout=4), "down 100 110")
+                  self.assertEqual(right.get(timeout=4), "down 500 140")
+                  self.move(one, 110, 130, 1)
+                  self.move(two, 530, 150, 1)
+                  self.assertEqual(left.get(timeout=4), "drag 110 130")
+                  self.assertEqual(right.get(timeout=4), "drag 530 150")
+                  self.move(one, 110, 130, 0)
+                  self.move(two, 530, 150, 0)
+                  for events, expected in ((left, "up 110 130"), (right, "up 530 150")):
+                      event = events.get(timeout=4)
+                      while event.startswith("drag "):
+                          event = events.get(timeout=4)
+                      self.assertEqual(event, expected)
+                  self.expect(one, {"111111111111": ("alice", 110, 130, 0),
+                                    "222222222222": ("alice", 530, 150, 0)})
 
               def test_simultaneous_drag_and_disconnect(self):
                   def core():
