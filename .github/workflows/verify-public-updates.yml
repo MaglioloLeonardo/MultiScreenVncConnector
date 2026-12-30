@@ -59,7 +59,7 @@ jobs:
         run: |
           set -eu
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends python3-venv python3-tk libpython3.10 binutils
+          sudo apt-get install -y --no-install-recommends python3-venv python3-tk libpython3.10 binutils xdotool imagemagick
           export WORK="$RUNNER_TEMP/packaging"
           sh linux/build.sh
           ./vnc-tunnel-manager --check-install 2.1.1
