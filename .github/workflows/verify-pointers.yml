@@ -1,46 +1,74 @@
-name: Publish verified Windows and Linux builds of 2.2.1
+name: Verify public installation of 2.2.1
 on:
   push:
     branches: [verify/pointers-2.2.1]
-permissions: {}
+permissions:
+  contents: read
 jobs:
-  publish:
-    if: github.repository == 'MaglioloLeonardo/MultiScreenVncConnector' && github.run_attempt == 1
-    runs-on: ubuntu-24.04
+  public-install:
+    env:
+      SOURCE: 85f3c352c792e5940e8c04f19583150dae4a36a8
+      WIN_SHA: e91626c67eb89ce584cee7e7be1bba8151758d631d37ffacdbb2f314ea98c6d2
+      LINUX_SHA: 0eb912dc726cea3e1007f5896e673554ef47fd42a573d89bebfc2ae402801a94
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, ubuntu-22.04]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 6
-    permissions:
-      contents: write
-      actions: read
     steps:
-      - name: Verify the tested packages and release commit, then publish
-        env:
-          GH_TOKEN: ${{ github.token }}
-          SOURCE: '85f3c352c792e5940e8c04f19583150dae4a36a8'
-          BUILD: '52827354076'
-        shell: bash
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: '480a7aeca64e4f2cab42cfc666a9e56a7783ac9f'
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - name: Download and preflight the published release and sources without credentials
+        shell: python
         run: |
-          set -euo pipefail
-          api="repos/$GITHUB_REPOSITORY"
-          test "$(gh api "$api/commits/main" --jq .sha)" = "$SOURCE"
-          test "$(gh api "$api/actions/runs/$BUILD" --jq .conclusion)" = success
-          test "$(gh api "$api/actions/runs/$BUILD" --jq .head_sha)" = '26e94746ad7758b4cee44524a748470211dd17e9'
-          test "$(gh api "$api/releases/latest" --jq .tag_name)" = v2.2.0
-          test "$(gh api "$api/git/matching-refs/tags/v2.2.1" --jq 'length')" = 0
-          gh api "$api/actions/artifacts/18273355340/zip" > windows.zip
-          gh api "$api/actions/artifacts/18273500323/zip" > linux.zip
-          echo "299305695a8bba14c0964e73aa667039aa7028b104a071ef4cc468f763244ce8  windows.zip" | sha256sum --check
-          echo "c0f65997f28dfe6c29879c84a12df943255b6db25a537d64f08a83161014e87c  linux.zip" | sha256sum --check
-          unzip -p windows.zip VNC.Tunnel.Manager.exe > VNC.Tunnel.Manager.exe
-          unzip -p linux.zip vnc-tunnel-manager > vnc-tunnel-manager
-          test -s VNC.Tunnel.Manager.exe && test -s vnc-tunnel-manager
-          sha256sum VNC.Tunnel.Manager.exe vnc-tunnel-manager
-          cat > notes.md <<'END'
-          **Independent pointers** now sends keyboard and mouse events together. Click a window to focus your virtual keyboard. Another participant can type in a separate window while you hold Ctrl or drag.
-
-          - The viewer handles rapid pointer movements, scroll position and shortcuts in order.
-          - Colored arrows have a white outline and compact dark labels. Numbers appear only for duplicate logins.
-          - Both Windows and Linux clients preserve existing settings. The remote Linux desktop needs XInput 2, XTEST and SSH access to the display. The clipboard remains shared. Some programs support only a single focus.
-
-          [Setup and compatibility](https://github.com/MaglioloLeonardo/MultiScreenVncConnector/blob/v2.2.1/README.md#using-several-mice-on-the-same-display)
-          END
-          gh release create v2.2.1 VNC.Tunnel.Manager.exe vnc-tunnel-manager --repo "$GITHUB_REPOSITORY" --target "$SOURCE" --title "VNC Tunnel Manager 2.2.1" --notes-file notes.md --latest
+          import os, sys, tempfile, time, subprocess
+          from pathlib import Path
+          sys.path.insert(0, os.getcwd())
+          import updater
+          assert not any(os.getenv(k) for k in ("GITHUB_TOKEN", "GH_TOKEN"))
+          assert updater.VERSION == "2.2.0"
+          for frozen in (True, False):
+              with tempfile.TemporaryDirectory(prefix="VNC test ") as tmp:
+                  root = Path(tmp).resolve()
+                  binary = "VNC Tunnel Manager.exe" if sys.platform == "win32" else "vnc-tunnel-manager"
+                  target = root / (binary if frozen else updater.ENTRY)
+                  target.write_bytes(b"old")
+                  settings = root / "settings.json"
+                  settings.write_bytes(b'{"profile":"fast"}')
+                  updater.VERSION = "2.2.0"
+                  for _ in range(6):
+                      update = updater.latest(frozen=frozen)
+                      if update and update.version == "2.2.1":
+                          break
+                      time.sleep(10)
+                  assert update and update.version == "2.2.1"
+                  if frozen:
+                      expected = os.environ["WIN_SHA"] if sys.platform == "win32" else os.environ["LINUX_SHA"]
+                      assert update.digest == expected
+                  else:
+                      assert update.path == "/archive/" + os.environ["SOURCE"] + ".zip"
+                  reports = []
+                  plan = updater.prepare(update, target, progress=lambda stage, count=0, total=0: reports.append((stage, count, total)))
+                  assert any(stage=="Downloading" and count>0 for stage,count,total in reports)
+                  assert reports[-1][0] == "Testing the new version…"
+                  assert target.read_bytes() == b"old"
+                  try:
+                      plan.replace()
+                  finally:
+                      plan.discard()
+                  assert target.read_bytes() != b"old"
+                  assert settings.read_bytes() == b'{"profile":"fast"}'
+                  if not frozen:
+                      assert (root / "cursor_overlay.py").is_file()
+                      assert updater.source_version((root / "version.py").read_bytes()) == "2.2.1"
+                  command = [str(target)] if frozen else [sys.executable, "-B", str(target)]
+                  subprocess.run([*command, "--check-install", "2.2.1"], cwd=root, check=True, timeout=60)
+                  updater.VERSION = "2.2.1"
+                  assert updater.latest(frozen=frozen) is None
+                  print("Stable download, preflight, file replacement and version verified", target.name)
