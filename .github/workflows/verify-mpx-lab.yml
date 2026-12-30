@@ -1,0 +1,336 @@
+name: Isolated X11 input verification
+on:
+  push:
+    branches: [verify/mpx-lab-2.2.0]
+permissions:
+  contents: read
+jobs:
+  pointers:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    steps:
+      - name: Run simultaneous input on disposable X displays
+        run: |
+          set -eu
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends xvfb xauth xdotool xinput libxi6 libxtst6 tigervnc-standalone-server
+          mkdir -p tests
+          cat >mpx_server.py <<'PY'
+          """Sent over SSH to the Linux X server as a short-lived Python 3 command.
+
+          Each process owns one X connection and optionally one master pointer. The X server
+          itself is the registry for the other viewers. No listener or shared file is needed.
+          """
+          import ctypes as c
+          import json
+          import os
+          import re
+          import select
+          import signal
+          import sys
+          import time
+
+          Int, Ptr, Window, Double = c.c_int, c.c_void_p, c.c_ulong, c.c_double
+          XIAllMasterDevices = XIMasterPointer = XIAddMaster = 1
+          XIRemoveMaster = XIFloating = 2
+
+
+          class Device(c.Structure):
+              _fields_ = [("id", Int), ("name", c.c_char_p), ("use", Int), ("attachment", Int),
+                          ("enabled", Int), ("count", Int), ("classes", Ptr)]
+
+
+          class Add(c.Structure):
+              _fields_ = [("type", Int), ("name", c.c_char_p), ("core", Int), ("enabled", Int)]
+
+
+          class Remove(c.Structure):
+              _fields_ = [("type", Int), ("id", Int), ("mode", Int), ("pointer", Int), ("keyboard", Int)]
+
+
+          class Buttons(c.Structure):
+              _fields_ = [("length", Int), ("mask", c.POINTER(c.c_ubyte))]
+
+
+          def bind(library, name, result, *args):
+              func = getattr(library, name)
+              func.argtypes, func.restype = args, result
+              return func
+
+
+          class Pointers:
+              def __init__(self):
+                  x, xi, xt = (c.CDLL(lib) for lib in ("libX11.so.6", "libXi.so.6", "libXtst.so.6"))
+                  self.sync = bind(x, "XSync", Int, Ptr, Int)
+                  self.free = bind(x, "XFree", Int, Ptr)
+                  self.close_display = bind(x, "XCloseDisplay", Int, Ptr)
+                  self.grab = bind(x, "XGrabServer", Int, Ptr)
+                  self.ungrab = bind(x, "XUngrabServer", Int, Ptr)
+                  self.devices = bind(xi, "XIQueryDevice", c.POINTER(Device), Ptr, Int, Ptr)
+                  self.free_devices = bind(xi, "XIFreeDeviceInfo", None, Ptr)
+                  self.change = bind(xi, "XIChangeHierarchy", Int, Ptr, Ptr, Int)
+                  self.choose = bind(xi, "XISetClientPointer", Int, Ptr, Window, Int)
+                  self.selected = bind(xi, "XIGetClientPointer", Int, Ptr, Window, Ptr)
+                  self.query = bind(xi, "XIQueryPointer", Int, Ptr, Int, Window, *([Ptr] * 9))
+                  self.move = bind(xt, "XTestFakeMotionEvent", Int, Ptr, Int, Int, Int, c.c_ulong)
+                  self.button = bind(xt, "XTestFakeButtonEvent", Int, Ptr, c.c_uint, Int, c.c_ulong)
+                  self.display = d = bind(x, "XOpenDisplay", Ptr, c.c_char_p)(None)
+                  if not d:
+                      raise RuntimeError("no display")
+                  self.root = bind(x, "XDefaultRootWindow", Window, Ptr)(d)
+                  self.error = False
+                  # A peer can leave between XIQueryDevice and XIQueryPointer.
+                  self.handler = c.CFUNCTYPE(Int, Ptr, Ptr)(self.on_error)
+                  bind(x, "XSetErrorHandler", Ptr, Ptr)(self.handler)
+                  major, minor = Int(2), Int(0)
+                  if bind(xi, "XIQueryVersion", Int, Ptr, Ptr, Ptr)(d, c.byref(major), c.byref(minor)) or major.value < 2:
+                      raise RuntimeError("XInput 2 required")
+                  if not bind(xt, "XTestQueryExtension", Int, Ptr, Ptr, Ptr, Ptr, Ptr)(d, *[c.byref(Int()) for _ in range(4)]):
+                      raise RuntimeError("XTEST required")
+                  self.name = None
+                  self.id = self.mask = 0
+
+              def on_error(self, display, event):
+                  self.error = True
+                  return 0
+
+              def masters(self):
+                  count = Int()
+                  items = self.devices(self.display, XIAllMasterDevices, c.byref(count))
+                  if not items:
+                      raise RuntimeError("cannot list devices")
+                  try:
+                      return {p.name: p.id for p in items[:count.value] if p.use == XIMasterPointer and p.enabled}
+                  finally:
+                      self.free_devices(items)
+
+              def start(self, name):
+                  if name + b" pointer" in self.masters():
+                      raise RuntimeError("duplicate name")
+                  d = self.display
+                  self.name = name + b" pointer"
+                  if self.change(d, c.byref(Add(XIAddMaster, name, 1, 1)), 1):
+                      raise RuntimeError("cannot create master")
+                  self.id = self.masters()[self.name]
+                  # Window None selects a pointer for THIS client only. XTEST then
+                  # generates events on its private slave device, including during drags.
+                  self.choose(d, 0, self.id)
+                  self.check_selected()
+
+              def check_selected(self):
+                  chosen = Int()
+                  if (not self.selected(self.display, 0, c.byref(chosen)) or chosen.value != self.id or self.error):
+                      raise RuntimeError("independent pointer unavailable")
+
+              def send(self, x, y, mask):
+                  if not self.id or not (0 <= x < 65536 and 0 <= y < 65536 and 0 <= mask < 128):
+                      raise ValueError("invalid input")
+                  self.check_selected()
+                  self.move(self.display, -1, x, y, 0)
+                  for i in range(7):
+                      bit = 1 << i
+                      if (self.mask ^ mask) & bit:
+                          self.button(self.display, i + 1, int(bool(mask & bit)), 0)
+                  self.mask = mask
+
+              def position(self, device):
+                  root, child, x, y, wx, wy = Window(), Window(), Double(), Double(), Double(), Double()
+                  buttons, mods, group = Buttons(), (Int * 4)(), (Int * 4)()
+                  ok = self.query(self.display, device, self.root,
+                                  *[c.byref(v) for v in (root, child, x, y, wx, wy, buttons, mods, group)])
+                  try:
+                      if ok:
+                          return int(x.value), int(y.value), buttons.mask[0] >> 1 if buttons.length else 0
+                  finally:
+                      if buttons.mask:
+                          self.free(buttons.mask)
+
+              def snapshot(self):
+                  rows = []
+                  devices = self.masters()
+                  if self.name and devices.get(self.name) != self.id:
+                      raise RuntimeError("pointer removed")
+                  for name, device in devices.items():
+                      match = re.fullmatch(rb"VTM-([0-9a-f]{12})-([A-Za-z0-9_.-]{1,64}) pointer", name)
+                      if match:
+                          pos = self.position(device)
+                          if self.error or pos is None:
+                              self.error = False
+                              if device == self.id:
+                                  raise RuntimeError("cannot read own pointer")
+                              continue
+                          rows.append([match[1].decode(), match[2].decode(), *pos])
+                  return rows
+
+              def close(self):
+                  d = self.display
+                  try:
+                      if self.name:
+                          # The server may already have reused a device number. Only
+                          # remove the master we created, checking its name atomically.
+                          self.grab(d)
+                          try:
+                              device = self.masters().get(self.name)
+                              if device and (not self.id or device == self.id):
+                                  change = Remove(XIRemoveMaster, device, XIFloating, 0, 0)
+                                  self.change(d, c.byref(change), 1)
+                          finally:
+                              self.ungrab(d)
+                              self.sync(d, 0)
+                  finally:
+                      self.close_display(d)
+
+
+          def serve(pointers):
+              pending, previous = b"", None
+              now = time.monotonic()
+              next_frame = last_report = 0
+              deadline = now + 15
+              while now < deadline:
+                  if now >= next_frame:
+                      rows = pointers.snapshot()
+                      if rows != previous or now - last_report >= 2:
+                          print("VTM:peers", json.dumps(rows), flush=True)
+                          previous, last_report = rows, now
+                      next_frame = now + 0.05
+                  if select.select([0], [], [], max(0, next_frame - time.monotonic()))[0]:
+                      data = os.read(0, 4096)
+                      if not data:
+                          return
+                      *lines, pending = (pending + data).split(b"\n")
+                      if len(pending) > 40:
+                          raise ValueError("invalid input")
+                      for line in lines:
+                          if line != b".":
+                              pointers.send(*map(int, line.split()))
+                      pointers.sync(pointers.display, 0)
+                      if pointers.error:
+                          raise RuntimeError("input failed")
+                      deadline = time.monotonic() + 15
+                  now = time.monotonic()
+
+
+          def stop(signum, frame):
+              raise SystemExit
+
+
+          def main():
+              pointers = Pointers()
+              try:
+                  for sig in (signal.SIGHUP, signal.SIGTERM):
+                      signal.signal(sig, stop)
+                  if sys.argv[1] != "-":
+                      pointers.start(sys.argv[1].encode("ascii"))
+                  serve(pointers)
+              finally:
+                  pointers.close()
+
+
+          if __name__ == "__main__":
+              main()
+
+          PY
+          cat >tests/test_mpx.py <<'PY'
+          """Opt in only on a disposable X server. This test injects real X11 input."""
+          import json
+          import os
+          import queue
+          import subprocess
+          import sys
+          import threading
+          import time
+          import unittest
+          from pathlib import Path
+
+
+          @unittest.skipUnless(os.environ.get("VTM_TEST_MPX") == "1", "requires isolated X server")
+          class MultiPointer(unittest.TestCase):
+              def open(self, label):
+                  script = Path(__file__).resolve().parents[1] / "mpx_server.py"
+                  proc = subprocess.Popen([sys.executable, "-u", str(script), label],
+                                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+                  self.addCleanup(self.close, proc)
+                  proc.reports = queue.Queue()
+
+                  def read():
+                      for line in proc.stdout:
+                          if line.startswith("VTM:peers "):
+                              proc.reports.put(json.loads(line.split(" ", 1)[1]))
+                      proc.reports.put(None)
+
+                  threading.Thread(target=read, daemon=True).start()
+                  return proc
+
+              @staticmethod
+              def close(proc):
+                  if proc.poll() is None:
+                      proc.stdin.close()
+                      try:
+                          proc.wait(3)
+                      except subprocess.TimeoutExpired:
+                          proc.kill()
+                          proc.wait()
+                  proc.stdout.close()
+
+              def expect(self, proc, expected):
+                  last = None
+                  deadline = time.monotonic() + 4
+                  while time.monotonic() < deadline:
+                      try:
+                          rows = proc.reports.get(timeout=0.25)
+                      except queue.Empty:
+                          continue
+                      self.assertIsNotNone(rows, "X11 helper exited early")
+                      last = {key: (name, x, y, mask) for key, name, x, y, mask in rows}
+                      if last == expected:
+                          return
+                  self.assertEqual(last, expected)
+
+              @staticmethod
+              def move(proc, x, y, mask):
+                  print(x, y, mask, file=proc.stdin, flush=True)
+
+              def test_simultaneous_drag_and_disconnect(self):
+                  def core():
+                      return subprocess.check_output(["xdotool", "getmouselocation", "--shell"])
+
+                  before = core()
+                  a, b = "0123456789ab", "fedcba987654"
+                  observer = self.open("-")
+                  self.expect(observer, {})
+                  one, two = self.open("VTM-" + a + "-alice"), self.open("VTM-" + b + "-bob")
+                  self.move(one, 130, 120, 1)
+                  self.move(two, 720, 340, 1)
+                  expected = {a: ("alice", 130, 120, 1), b: ("bob", 720, 340, 1)}
+                  for client in (one, two, observer):
+                      self.expect(client, expected)
+                  self.move(one, 210, 170, 1)
+                  self.expect(observer, {a: ("alice", 210, 170, 1), b: expected[b]})
+                  self.move(two, 708, 293, 1)
+                  self.move(one, 210, 170, 0)
+                  self.expect(observer, {a: ("alice", 210, 170, 0), b: ("bob", 708, 293, 1)})
+                  self.assertEqual(core(), before)
+                  self.close(two)  # Disconnect in the middle of a drag.
+                  self.expect(one, {a: ("alice", 210, 170, 0)})
+                  self.close(one)
+                  self.expect(observer, {})
+                  self.assertEqual(core(), before)
+                  self.assertNotIn(b"VTM-", subprocess.check_output(["xinput", "list", "--short"]))
+
+          PY
+          export PYTHONPATH="$PWD/tests:$PWD" VTM_TEST_MPX=1
+          xvfb-run -a /usr/bin/python3 -m unittest -v test_mpx
+          set -eu
+          d=$(mktemp -d)
+          export HOME="$d" DISPLAY=:4912 XAUTHORITY="$d/.Xauthority"
+          test ! -e /tmp/.X11-unix/X4912
+          touch "$XAUTHORITY"
+          xauth add "$DISPLAY" . "$(mcookie)"
+          Xtigervnc "$DISPLAY" -auth "$XAUTHORITY" -nolisten tcp -localhost -rfbport -1 -geometry 1024x768 -noreset >"$d/test.log" 2>&1 &
+          p=$!
+          trap 'kill "$p" 2>/dev/null || true' EXIT
+          sleep .5
+          if ! kill -0 "$p"; then tail -20 "$d/test.log"; exit 1;fi
+          xinput list
+
+          /usr/bin/python3 -m unittest -v test_mpx
