@@ -1,46 +1,65 @@
-name: Publish verified 2.1.3 binaries
+name: Verify public installation of 2.1.3
 on:
   push:
     branches: [verify/downloads-2.1.3]
-permissions: {}
+permissions:
+  contents: read
 jobs:
-  publish:
-    if: github.repository == 'MaglioloLeonardo/MultiScreenVncConnector' && github.run_attempt == 1
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      contents: write
-      actions: read
+  public-install:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, ubuntu-22.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 6
     steps:
-      - name: Check the release commit and the tested packages, then publish
-        env:
-          GH_TOKEN: ${{ github.token }}
-          SOURCE: '4f66b6ac8fa1ffa059f79cb4dfa89c716625787e'
-          BUILD: '52675869272'
-        shell: bash
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: '4f66b6ac8fa1ffa059f79cb4dfa89c716625787e'
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - name: Download and preflight the published release and sources without credentials
+        shell: python
         run: |
-          set -euo pipefail
-          api="repos/$GITHUB_REPOSITORY"
-          test "$(gh api "$api/commits/main" --jq .sha)" = "$SOURCE"
-          test "$(gh api "$api/actions/runs/$BUILD" --jq .conclusion)" = success
-          test "$(gh api "$api/actions/runs/$BUILD" --jq .head_sha)" = 'ac47aadc0532c787e393ef25802de25ed3be389c'
-          test "$(gh api "$api/releases/latest" --jq .tag_name)" = v2.1.2
-          test "$(gh api "$api/git/matching-refs/tags/v2.1.3" --jq 'length')" = 0
-          gh api "$api/actions/artifacts/18210595383/zip" > windows.zip
-          gh api "$api/actions/artifacts/18207964982/zip" > linux.zip
-          echo "9ceae521bf0bf0c279735c5608704b3aa1a4ce04352ee4d1d82cf85ee1ccd52e  windows.zip" | sha256sum --check
-          echo "8343427adc2a34eaad6852099fd4bf95604ae279c8d8f565cbd32c39d5edb892  linux.zip" | sha256sum --check
-          unzip -p windows.zip VNC.Tunnel.Manager.exe > VNC.Tunnel.Manager.exe
-          unzip -p linux.zip vnc-tunnel-manager > vnc-tunnel-manager
-          test -s VNC.Tunnel.Manager.exe && test -s vnc-tunnel-manager
-          sha256sum VNC.Tunnel.Manager.exe vnc-tunnel-manager
-          cat > notes.md <<'END'
-          The manager now uses a dark theme on Windows and Linux.
-
-          - The update panel shows download progress, file size when available, and the startup check.
-          - Downloads use public GitHub links. Cancel at any time before replacement, or retry after a timeout.
-          - On Windows, the required-programs installer also supports cancellation and a time limit.
-
-          If your previous version is stuck on **Downloading…**, close it and replace the old executable with the file for your platform. On Linux, run `chmod +x vnc-tunnel-manager` once. Existing preferences and connection settings stay in place.
-          END
-          gh release create v2.1.3 VNC.Tunnel.Manager.exe vnc-tunnel-manager --repo "$GITHUB_REPOSITORY" --target "$SOURCE" --title "VNC Tunnel Manager 2.1.3" --notes-file notes.md --latest
+          import os, sys, tempfile, time
+          from pathlib import Path
+          sys.path.insert(0, os.getcwd())
+          import updater
+          assert not any(os.getenv(k) for k in ("GITHUB_TOKEN", "GH_TOKEN"))
+          assert updater.VERSION == "2.1.3"
+          for frozen in (True, False):
+              with tempfile.TemporaryDirectory(prefix="VNC test ") as tmp:
+                  root = Path(tmp).resolve()
+                  binary = "VNC Tunnel Manager.exe" if sys.platform == "win32" else "vnc-tunnel-manager"
+                  target = root / (binary if frozen else updater.ENTRY)
+                  target.write_bytes(b"old")
+                  settings = root / "settings.json"
+                  settings.write_bytes(b'{"profile":"fast"}')
+                  updater.VERSION = "2.1.2"
+                  for _ in range(6):
+                      update = updater.latest(frozen=frozen)
+                      if update and update.version == "2.1.3":
+                          break
+                      time.sleep(10)
+                  assert update and update.version == "2.1.3"
+                  if frozen:
+                      expected = "69c9a4baa66c25941dfe149b6915c0f951e710011a587ec2b6326c1bdee9ca7d" if sys.platform == "win32" else "8106b73e50c663e8f30bb46e563146675c166d571f5c84daf82125699583d705"
+                      assert update.digest == expected
+                  else:
+                      assert update.path == "/archive/4f66b6ac8fa1ffa059f79cb4dfa89c716625787e.zip"
+                  reports = []
+                  plan = updater.prepare(update, target, progress=lambda stage, count=0, total=0: reports.append((stage, count, total)))
+                  assert any(stage=="Downloading" and count>0 for stage,count,total in reports)
+                  assert reports[-1][0] == "Testing the new version…"
+                  assert target.read_bytes() == b"old"
+                  try:
+                      plan.replace()
+                  finally:
+                      plan.discard()
+                  assert target.read_bytes() != b"old"
+                  assert settings.read_bytes() == b'{"profile":"fast"}'
+                  updater.VERSION = "2.1.3"
+                  assert updater.latest(frozen=frozen) is None
+                  print("Stable download, preflight, file replacement and version verified", target.name)
