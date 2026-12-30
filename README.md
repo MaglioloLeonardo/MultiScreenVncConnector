@@ -7,6 +7,9 @@ The program is a single file for each system. Download it from the
 `VNC.Tunnel.Manager.exe` for Windows, `vnc-tunnel-manager` for Linux. Neither of them knows the server: the
 address and the passwords are in a separate file.
 
+The manager uses a dark theme on Windows and Linux. It shows the installed version next to
+the title. Native system dialogs may follow the desktop theme.
+
 ## GitHub updates
 
 The program checks the public [MultiScreenVncConnector repository](https://github.com/MaglioloLeonardo/MultiScreenVncConnector)
@@ -17,6 +20,12 @@ GitHub credentials saved by earlier versions or set in the environment.
 **Skip this version** suppresses just that version.
 **Update…** always checks again, including a skipped version. Installing restarts the program.
 If you have tunnels open, you can still cancel before they close.
+
+During a manual check or installation the status panel shows each step and the amount received.
+It shows the percentage when GitHub supplies the file size. **Cancel** stops the update without
+replacing your files. A transfer with no progress for 30 seconds stops so you can retry.
+If GitHub temporarily limits checks, you can also use the [release downloads](https://github.com/MaglioloLeonardo/MultiScreenVncConnector/releases/latest).
+Close the program before replacing an executable manually.
 
 - When started with Python, the program reads `version.py` from `main` and downloads the ZIP of
   that same commit. It replaces the runtime modules and bundled tools. Use a separate installation
@@ -241,9 +250,9 @@ python3 -m venv ~/vtm
 
 ## Building the programs
 
-For each new version, increase `VERSION` in `version.py` (three numbers, for example `2.1.3`).
+For each new version, increase `VERSION` in `version.py` (three numbers, for example `2.1.4`).
 Push the version change together with the runtime files to `main`. Build both executables from
-that commit and publish a stable release tagged `v2.1.3` with `VNC.Tunnel.Manager.exe` and
+that commit and publish a stable release tagged `v2.1.4` with `VNC.Tunnel.Manager.exe` and
 `vnc-tunnel-manager`. The tag and embedded version must agree. Keep the `--check-install` startup
 check compatible with older updaters.
 

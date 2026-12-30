@@ -83,6 +83,25 @@ class WindowsLaunch(unittest.TestCase):
         self.assertEqual((self.root / self.name).read_bytes(), b"new")
         self.assertFalse(self.work.exists())
 
+    @unittest.skipUnless(sys.platform == "win32", "Needs Windows process handling")
+    def test_winget_timeout_and_cancel_leave_no_blocking_pipe(self):
+        for stop in (True, False):
+            with mock.patch.object(app.system, "install_command", return_value=["winget"]), \
+                    mock.patch.object(subprocess, "Popen") as start:
+                proc = start.return_value
+                proc.poll.return_value = None
+                def wait(timeout):
+                    if timeout < 1:
+                        raise subprocess.TimeoutExpired("winget", timeout)
+                    return 0
+                proc.wait.side_effect = wait
+                cancel = mock.Mock()
+                cancel.is_set.return_value = stop
+                result = app.system.install_tool(app.PLINK, mock.Mock(), cancel)
+                self.assertIn("cancelled" if stop else "timed out", result)
+                self.assertNotEqual(start.call_args.kwargs["stdout"], subprocess.PIPE)
+                proc.kill.assert_called_once()
+
     @unittest.skipUnless(sys.platform == "win32", "Needs Windows and Tk")
     def test_public_updates_and_window_on_windows(self):
         settings = app.Settings(self.root / "settings.json")

@@ -10,8 +10,11 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import zipfile
 from dataclasses import dataclass
+from http.client import HTTPException
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
@@ -19,7 +22,9 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from version import VERSION
 
-API = "https://api.github.com/repos/MaglioloLeonardo/MultiScreenVncConnector"
+REPOSITORY = "MaglioloLeonardo/MultiScreenVncConnector"
+API = "https://api.github.com/repos/" + REPOSITORY
+WEB = "https://github.com/" + REPOSITORY
 ENTRY = "vnc_tunnel_manager.pyw"
 MAX_BYTES = 300 * 1024 * 1024
 FROZEN = bool(getattr(sys, "frozen", False))
@@ -32,7 +37,7 @@ class UpdateError(Exception):
 class GithubRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         dest = urlsplit(newurl)
-        if dest.scheme != "https" or not (dest.hostname in ("api.github.com", "codeload.github.com")
+        if dest.scheme != "https" or not (dest.hostname in ("api.github.com", "github.com", "codeload.github.com")
                                            or (dest.hostname or "").endswith(".githubusercontent.com")):
             raise UpdateError("GitHub redirected the download to an unexpected site.")
         return super().redirect_request(req, fp, code, msg, headers, newurl)
@@ -40,7 +45,9 @@ class GithubRedirect(HTTPRedirectHandler):
 
 def request(path, accept="application/vnd.github+json"):
     """Read from the fixed public repository without any GitHub credentials."""
-    req = Request(API + path, headers={"Accept": accept, "User-Agent": "VncTunnelManager/" + VERSION})
+    # Use public downloads for large files. Only metadata needs the rate-limited API.
+    root = WEB if path.startswith(("/releases/download/", "/archive/")) else API
+    req = Request(root + path, headers={"Accept": accept, "User-Agent": "VncTunnelManager/" + VERSION})
     try:
         return build_opener(GithubRedirect()).open(req, timeout=20)
     except HTTPError as exc:
@@ -50,7 +57,9 @@ def request(path, accept="application/vnd.github+json"):
             if exc.code in (401, 404):
                 raise UpdateError("The public repository or requested version is unavailable on GitHub.") from None
             raise UpdateError(f"GitHub returned HTTP {exc.code}.") from None
-    except OSError:
+    except TimeoutError:
+        raise UpdateError("GitHub took too long to respond. Check your connection and try again.") from None
+    except (OSError, HTTPException):
         raise UpdateError("Could not reach GitHub. Check the network and try again.") from None
 
 
@@ -90,7 +99,7 @@ def latest(*, frozen=FROZEN) -> Update | None:
         with request("/contents/version.py?ref=" + sha, "application/vnd.github.raw+json") as stream:
             version = source_version(stream.read(1024))
         if version_number(version) > version_number(VERSION):
-            return Update(version, "/zipball/" + sha)
+            return Update(version, f"/archive/{sha}.zip")
         return None
 
     release = metadata("/releases/latest")
@@ -106,20 +115,39 @@ def latest(*, frozen=FROZEN) -> Update | None:
             digest = asset.get("digest") or ""
             if not re.fullmatch("sha256:[0-9a-f]{64}", digest) or not 0 < asset["size"] <= MAX_BYTES:
                 raise UpdateError("GitHub did not provide a valid size and SHA-256 for the program.")
-            return Update(version, f"/releases/assets/{int(asset['id'])}", digest[7:], asset["size"])
+            return Update(version, f"/releases/download/{release['tag_name']}/{name}", digest[7:], asset["size"])
     raise UpdateError(f"Release {version} has no {name}.")
 
 
-def download(update, target):
+def _silent(stage, received=0, total=0):
+    pass
+
+
+def download(update, target, progress=_silent):
     digest = hashlib.sha256()
-    accept = "application/octet-stream" if update.digest else "application/vnd.github+json"
-    with request(update.path, accept) as stream, target.open("xb") as out:
-        while chunk := stream.read(1024 * 1024):
-            if out.tell() + len(chunk) > MAX_BYTES:
-                raise UpdateError("The download is too large.")
+    with request(update.path, "application/octet-stream") as stream, target.open("xb") as out:
+        length = getattr(stream, "headers", {}).get("Content-Length", "")
+        total = update.size or (int(length) if length.isdigit() else 0)
+        if total > MAX_BYTES:
+            raise UpdateError("The download is too large.")
+        progress("Downloading", 0, total)
+        # Deliver progress even when the connection is too slow to fill a buffer.
+        read = getattr(stream, "read1", stream.read)
+        while True:
+            try:
+                chunk = read(64 * 1024)
+            except (OSError, HTTPException):
+                raise UpdateError("The download was interrupted. Check your connection and retry.") from None
+            if not chunk:
+                break
+            if out.tell() + len(chunk) > (total or MAX_BYTES):
+                raise UpdateError("The download is larger than expected.")
             out.write(chunk)
             digest.update(chunk)
-        if update.digest and (digest.hexdigest() != update.digest or out.tell() != update.size):
+            progress("Downloading", out.tell(), total)
+        if not out.tell() or (total and out.tell() != total):
+            raise UpdateError("The download stopped before it was complete. Please retry.")
+        if update.digest and digest.hexdigest() != update.digest:
             raise UpdateError("The downloaded program did not match the GitHub release.")
 
 
@@ -233,7 +261,7 @@ Start-Process -FilePath $env:VTM_DEST
             os.execv(sys.executable, args)
 
 
-def prepare(update, target=None) -> Installation:
+def prepare(update, target=None, *, progress=_silent) -> Installation:
     """Stage next to the destination on the same filesystem for atomic replacements."""
     if target is None:
         target = Path(sys.executable) if FROZEN else Path(__file__).with_name(ENTRY)
@@ -244,14 +272,16 @@ def prepare(update, target=None) -> Installation:
         folder = work / "new"
         folder.mkdir()
         if update.digest:
-            download(update, folder / target.name)
+            download(update, folder / target.name, progress)
             (folder / target.name).chmod(0o755)
             files = [target.name]
         else:
             archive = work / "sources.zip"
-            download(update, archive)
+            download(update, archive, progress)
+            progress("Unpacking the update…")
             files = extract_sources(archive, folder, update.version)
         command = [str(folder / target.name)] if update.digest else [sys.executable, "-B", str(folder / ENTRY)]
+        progress("Testing the new version…")
         probe = subprocess.run([*command, "--check-install", update.version], cwd=folder, timeout=60,
                                env=dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1"),
                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -262,3 +292,59 @@ def prepare(update, target=None) -> Installation:
     except Exception:
         shutil.rmtree(work, ignore_errors=True)
         raise
+
+
+class UpdateJob:
+    """One cancellable check or download. The worker never touches the GUI."""
+    def __init__(self, update=None):
+        self.update = update
+        self.result = None
+        self.error = ""
+        self.done = threading.Event()
+        self._lock = threading.Lock()
+        self._cancelled = False
+        self.started = time.monotonic()
+        self.report("Connecting to GitHub…" if update else "Checking GitHub for updates…", timeout=45)
+
+    def report(self, stage, received=0, total=0, *, timeout=None):
+        if self._cancelled:
+            raise UpdateError("Update cancelled.")
+        if timeout is None:
+            timeout = 30 if stage == "Downloading" else 75
+        self.status = stage, received, total, time.monotonic() + timeout
+
+    def timed_out(self):
+        now = time.monotonic()
+        return now >= self.status[3] or now - self.started >= 15 * 60
+
+    def cancel(self):
+        # A late result from a cancelled request must never replace a newer one.
+        with self._lock:
+            self._cancelled = True
+            if isinstance(self.result, Installation):
+                self.result.discard()
+                self.result = None
+
+    def run(self):
+        result = None
+        try:
+            result = prepare(self.update, progress=self.report) if self.update else latest()
+        except UpdateError as exc:
+            self.error = str(exc)
+        except PermissionError:
+            self.error = "Cannot write to the program folder. Move the program to a writable folder and retry."
+        except subprocess.TimeoutExpired:
+            self.error = "The new version did not start in time. The current version is unchanged."
+        except (HTTPException, TimeoutError):
+            self.error = "The connection to GitHub was interrupted. Please retry."
+        except zipfile.BadZipFile:
+            self.error = "The downloaded archive is incomplete or damaged. Please retry."
+        except Exception as exc:
+            # Avoid disclosing signed download URLs in the log.
+            self.error = f"Could not {'prepare' if self.update else 'check for'} the update ({type(exc).__name__})."
+        with self._lock:
+            if self._cancelled and isinstance(result, Installation):
+                result.discard()
+            else:
+                self.result = result
+            self.done.set()

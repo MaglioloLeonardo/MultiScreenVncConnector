@@ -1350,11 +1350,11 @@ def run_video(options: dict) -> int:
 
 # ───────────────────────── Window ─────────────────────────
 COLORS = {
-    "bg": "#f2f4f7", "card": "#ffffff", "line": "#d9dee5",
-    "text": "#18212d", "muted": "#566273",
-    "accent": "#1d5fbf", "accent_hover": "#174e9e", "accent_off": "#a9bfe0",
-    "hover": "#e9edf3",
-    "idle": "#a3adba", "ok": "#1a7f4b", "busy": "#b26a00", "error": "#b3261e",
+    "bg": "#10151e", "card": "#19212e", "line": "#303e51", "field": "#111925",
+    "text": "#eff4fc", "muted": "#afbed1", "on_accent": "#071a2c",
+    "accent": "#74baff", "accent_hover": "#98ceff", "accent_off": "#324966",
+    "hover": "#2a394f", "button": "#222e3f",
+    "idle": "#8696ac", "ok": "#60dfb1", "busy": "#ffc674", "error": "#ff958e",
 }
 
 
@@ -1365,7 +1365,7 @@ def apply_style(root: tk.Misc) -> None:
     style.theme_use("clam")
     root.configure(bg=c["bg"])
     style.configure(".", background=c["bg"], foreground=c["text"], font=font(10),
-                    bordercolor=c["line"], lightcolor=c["card"], darkcolor=c["card"],
+                    bordercolor=c["line"], lightcolor=c["line"], darkcolor=c["line"],
                     focuscolor=c["accent"])
     style.configure("Card.TFrame", background=c["card"])
     style.configure("Border.TFrame", background=c["line"])
@@ -1380,17 +1380,18 @@ def apply_style(root: tk.Misc) -> None:
     }.items():
         style.configure(name, **extra)
 
-    style.configure("TButton", background=c["card"], padding=(10, 5), borderwidth=1, relief="solid",
-                    anchor="center")
+    style.configure("TButton", background=c["button"], foreground=c["text"], padding=(10, 5),
+                    lightcolor=c["button"], darkcolor=c["button"], borderwidth=1,
+                    relief="solid", anchor="center")
     style.map("TButton",
               background=[("disabled", c["bg"]), ("active", c["hover"])],
               foreground=[("disabled", c["idle"])],
               bordercolor=[("focus", c["accent"])])
-    style.configure("Primary.TButton", background=c["accent"], foreground="#ffffff",
+    style.configure("Primary.TButton", background=c["accent"], foreground=c["on_accent"],
                     bordercolor=c["accent"], lightcolor=c["accent"], darkcolor=c["accent"])
     style.map("Primary.TButton",
               background=[("disabled", c["accent_off"]), ("active", c["accent_hover"])],
-              foreground=[("disabled", "#ffffff")],
+              foreground=[("disabled", c["muted"])],
               bordercolor=[("focus", c["text"])])
     style.configure("More.TButton", padding=(4, 5), width=3)
     # A choice among a few buttons, always all in sight: the pressed one is the current one.
@@ -1398,15 +1399,27 @@ def apply_style(root: tk.Misc) -> None:
                     relief="solid", anchor="center")
     style.map("Choice.Toolbutton",
               background=[("selected", c["accent"]), ("active", c["hover"])],
-              foreground=[("selected", "#ffffff")],
+              foreground=[("selected", c["on_accent"])],
               bordercolor=[("focus", c["text"]), ("selected", c["accent"])],
               lightcolor=[("selected", c["accent"])], darkcolor=[("selected", c["accent"])],
               relief=[("selected", "solid")])
+    style.configure("TEntry", fieldbackground=c["field"], foreground=c["text"],
+                    insertcolor=c["text"], selectbackground=c["accent"], selectforeground=c["on_accent"],
+                    lightcolor=c["field"], darkcolor=c["field"], padding=(6, 4))
+    style.map("TEntry", bordercolor=[("focus", c["accent"])],
+              fieldbackground=[("disabled", c["card"]), ("readonly", c["card"])])
+    style.configure("Horizontal.TProgressbar", troughcolor=c["field"], background=c["accent"],
+                    bordercolor=c["field"], darkcolor=c["accent"], lightcolor=c["accent"],
+                    borderwidth=0, thickness=6)
+    style.configure("Vertical.TScrollbar", background=c["line"], troughcolor=c["field"],
+                    bordercolor=c["field"], arrowcolor=c["muted"])
+    style.map("Vertical.TScrollbar", background=[("active", c["hover"]), ("pressed", c["muted"])])
+    style.configure("TSeparator", background=c["line"])
     system.draw_marks(root, style, c)
 
     # The switch next to each "Open screen" button.
     root.switches = [make_switch(root, c["card"], color, on)
-                     for color, on in ((c["idle"], False), (c["accent"], True))]
+                     for color, on in ((c["line"], False), (c["accent"], True))]
     style.element_create("Switch.indicator", "image", root.switches[0], ("selected", root.switches[1]))
     style.layout("Switch.TCheckbutton", [("Checkbutton.padding", {"sticky": "nswe", "children": [
         ("Switch.indicator", {"side": "left", "sticky": ""}),
@@ -1601,7 +1614,10 @@ class TunnelManagerApp:
         head = ttk.Frame(outer)
         head.grid(row=0, column=0, sticky="ew", pady=(0, px(12)))
         head.columnconfigure(0, weight=1)
-        ttk.Label(head, text=APP_NAME, style="Title.TLabel").grid(row=0, column=0, sticky="w")
+        title = ttk.Frame(head)
+        title.grid(row=0, column=0, sticky="w")
+        ttk.Label(title, text=APP_NAME, style="Title.TLabel").pack(side="left")
+        ttk.Label(title, text=f"v{updater.VERSION}", style="Muted.TLabel").pack(side="left", padx=px(10))
         account = ttk.Frame(head)
         account.grid(row=1, column=0, sticky="w", pady=(px(4), 0))
         ttk.Label(account, text="User", style="Muted.TLabel").grid(row=0, column=0, padx=(0, px(6)))
@@ -1618,6 +1634,17 @@ class TunnelManagerApp:
         self.rustdesk_button.grid(row=0, column=2, rowspan=2, padx=(px(14), px(6)))
         ttk.Button(head, text="Required programs…", command=self.open_setup).grid(
             row=0, column=3, rowspan=2)
+
+        self.update_panel = ttk.Frame(head, style="Card.TFrame", padding=(px(12), px(8)))
+        self.update_panel.grid(row=2, column=0, columnspan=4, sticky="ew", pady=(px(10), 0))
+        self.update_panel.columnconfigure(0, weight=1)
+        self.update_status = ttk.Label(self.update_panel, style="Card.TLabel")
+        self.update_status.grid(row=0, column=0, sticky="w")
+        self.update_bar = ttk.Progressbar(self.update_panel, mode="determinate")
+        self.update_bar.grid(row=1, column=0, sticky="ew", pady=(px(5), 0))
+        self.cancel_button = ttk.Button(self.update_panel, text="Cancel", command=self.cancel_update)
+        self.cancel_button.grid(row=0, column=1, rowspan=2, padx=(px(14), 0))
+        self.update_panel.grid_remove()
 
         border = ttk.Frame(outer, style="Border.TFrame", padding=1)
         border.grid(row=1, column=0, sticky="ew")
@@ -1679,7 +1706,8 @@ class TunnelManagerApp:
         self.log_frame.columnconfigure(0, weight=1)
         self.log_frame.rowconfigure(0, weight=1)
         self.log_text = tk.Text(self.log_frame, height=11, width=40, wrap="word", state="disabled",
-                                font=system.font(9, fixed=True), relief="flat", bg=COLORS["card"],
+                                font=system.font(9, fixed=True), relief="flat", bg=COLORS["field"],
+                                selectbackground=COLORS["accent"], selectforeground=COLORS["on_accent"],
                                 fg=COLORS["text"], highlightthickness=1,
                                 highlightbackground=COLORS["line"], padx=px(8), pady=px(6))
         self.log_text.grid(row=0, column=0, sticky="nsew")
@@ -1957,29 +1985,80 @@ class TunnelManagerApp:
             self._update_worker(manual)
 
     def _update_worker(self, manual, update=None) -> None:
-        self.updating = True
+        job = updater.UpdateJob(update)
+        self.updating = job
         self.update_button.configure(text="Downloading…" if update else "Checking…", state="disabled")
+        if manual:
+            self.update_panel.grid()
+            self._fit()
+        threading.Thread(target=job.run, daemon=True, name="github-update").start()
+        self._poll_update(job, manual)
 
-        def run():
-            result, error = None, ""
-            try:
-                result = updater.prepare(update) if update else updater.latest()
-            except updater.UpdateError as exc:
-                error = str(exc)
-            except Exception as exc:
-                # A library exception may contain a signed URL. Do not copy it to the log.
-                error = f"Could not {'prepare' if update else 'check for'} the update ({type(exc).__name__})."
-            self._post(None, "update", (manual, result, error))
+    def _show_progress(self, text, received=0, total=0):
+        bar = self.update_bar
+        if total:
+            if str(bar["mode"]) != "determinate":
+                bar.stop()
+                bar.configure(mode="determinate")
+            bar.configure(value=received, maximum=total)
+            text += f"  {received * 100 // total}%   ·   {received / 1e6:.1f} / {total / 1e6:.1f} MB"
+        else:
+            if received:
+                text += f"  {received / 1e6:.1f} MB"
+            if str(bar["mode"]) != "indeterminate":
+                bar.configure(mode="indeterminate", maximum=100, value=0)
+                bar.start(16)
+        self.update_status.configure(text=text)
 
-        threading.Thread(target=run, daemon=True, name="github-update").start()
+    def _hide_progress(self):
+        self.update_bar.stop()
+        self.update_bar.configure(mode="determinate", value=0, maximum=100)
+        if self.update_panel.winfo_manager():
+            self.update_panel.grid_remove()
+            self._fit()
+
+    def cancel_update(self):
+        if self.updating:
+            self.updating.cancel()
+            self.updating = False
+            self._hide_progress()
+            self.update_button.configure(state="normal", text="Update…")
+            self.log("Update cancelled. The installed version is unchanged.")
+
+    def _poll_update(self, job, manual):
+        if self.closing or self.updating is not job:
+            return
+        if job.done.is_set():
+            # A setup or login window can hold the grab. Never keep a finished
+            # download behind a modal window with a disabled button indefinitely.
+            needs_dialog = manual or (job.result is not None and
+                                      self.settings["skip_version"] != job.result.version)
+            if not needs_dialog or not self.master.tk.call("grab", "current", self.master._w):
+                self._hide_progress()
+                self._update_ready(manual, job.result, job.error)
+                return
+            if job.status[0] != "Close the other dialog to continue.":
+                job.report("Close the other dialog to continue.", timeout=60)
+                self.update_panel.grid()
+                self._fit()
+            if job.timed_out():
+                self.cancel_update()
+                self.update_button.configure(text="Update · Retry…")
+                return
+            self._show_progress(*job.status[:3])
+        elif job.timed_out():
+            job.cancel()
+            self._hide_progress()
+            self._update_ready(manual, None, "Update timed out. Check the connection and try again.")
+            return
+        elif manual:
+            self._show_progress(*job.status[:3])
+        self._later("update_progress", 125, lambda: self._poll_update(job, manual))
 
     def _update_ready(self, manual, result, error) -> None:
         if self.closing:
             if isinstance(result, updater.Installation):
                 result.discard()
-            return
-        if self.master.grab_current() is not None:
-            self._later("show_update", 400, lambda: self._update_ready(manual, result, error))
             return
         self.updating = False
         self.update_button.configure(state="normal", text="Update…")
@@ -2414,9 +2493,7 @@ class TunnelManagerApp:
         try:
             while True:
                 session, kind, value = self.events.get_nowait()
-                if kind == "update":
-                    self.master.after_idle(self._update_ready, *value)
-                elif kind == "viewers":
+                if kind == "viewers":
                     self._viewers_ready(*value)
                 elif kind == "login":
                     self.master.after_idle(self._sign_in_ended, *value)
@@ -2639,6 +2716,8 @@ class TunnelManagerApp:
         if self.installation and self.settings.problem:
             messagebox.showerror(APP_NAME, "Cannot save the settings. Update cancelled.", parent=self.master)
             return
+        if self.updating:
+            self.updating.cancel()
         self.closing = True
         for timer in self.timers.values():
             self.master.after_cancel(timer)
@@ -2861,23 +2940,32 @@ class SetupWindow(tk.Toplevel):
         self.refresh()
 
     def install(self) -> None:
+        tools = self.missing()
         self.busy = True
-        for button in (self.main, self.again, self.server_pick, *(pick for _, pick in self.cards.values())):
+        self.stop_install = threading.Event()
+        self.main.configure(text="Cancel", command=self.stop_install.set)
+        for button in (self.again, self.server_pick, *(pick for _, pick in self.cards.values())):
             button.configure(state="disabled")
         self.progress.grid()
         self.progress.start(12)
-        threading.Thread(target=self._install_worker, args=(self.missing(),), daemon=True).start()
+        threading.Thread(target=self._install_worker, args=(tools,), daemon=True).start()
         self.after(100, self._pump)
 
     def _install_worker(self, tools: list[Tool]) -> None:
         errors = []
-        for tool in tools:
-            self.messages.put(("text", f"Installing {tool.title}… it may take a few minutes."))
-            error = system.install_tool(tool, lambda line: self.messages.put(("log", line)))
-            # All that counts is whether the program is there now: winget's codes are not enough.
-            if not find_tool(tool, self.app.settings):
-                errors.append(f"{tool.title}: {error or 'installed, but it cannot be found. Choose the file.'}")
-        self.messages.put(("done", errors))
+        try:
+            for tool in tools:
+                if self.stop_install.is_set():
+                    errors.append("Installation cancelled.")
+                    break
+                self.messages.put(("text", f"Installing {tool.title}… Check for a Windows confirmation request."))
+                error = system.install_tool(tool, lambda line: self.messages.put(("log", line)), self.stop_install)
+                if not find_tool(tool, self.app.settings):
+                    errors.append(f"{tool.title}: {error or 'installed, but it cannot be found. Choose the file.'}")
+        except Exception as exc:
+            errors.append(f"Could not finish the installation ({type(exc).__name__}). Click Check again.")
+        finally:
+            self.messages.put(("done", errors))
 
     def _pump(self) -> None:
         try:
@@ -2906,7 +2994,7 @@ class SetupWindow(tk.Toplevel):
 
     def close(self) -> None:
         if self.busy:
-            self.bell()             # winget is at work: closing now would hide the outcome
+            self.stop_install.set()
             return
         self.grab_release()
         self.destroy()

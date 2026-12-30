@@ -9,10 +9,13 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import winreg
 import zipfile
 from ctypes import wintypes
 from pathlib import Path
+
+from drawing import draw_marks  # noqa: F401  (same indicators as on Linux)
 
 EXE = ".exe"
 TOOLS = "tools"                             # folder of the programs included
@@ -324,19 +327,28 @@ def font(size: int, bold: bool = False, fixed: bool = False) -> tuple:
 
 
 def prepare_look(root, colors: dict) -> None:
-    """Nothing to do: Tk follows Windows by itself."""
+    root.tk_setPalette(background=colors["bg"], foreground=colors["text"], activeBackground=colors["hover"],
+                       activeForeground=colors["text"], selectColor=colors["accent"],
+                       selectBackground=colors["accent"], selectForeground=colors["on_accent"],
+                       highlightBackground=colors["bg"], highlightColor=colors["accent"],
+                       insertBackground=colors["text"])
+    root.option_add("*Entry.background", colors["field"])
+    root.option_add("*Menu.background", colors["card"])
 
+    def dark_caption(event):
+        window = event.widget
+        if not hasattr(window, "wm_frame"):
+            return
+        try:
+            frame = wintypes.HWND(int(window.wm_frame(), 0))
+            use_dark = wintypes.BOOL(True)
+            # DWMWA_USE_IMMERSIVE_DARK_MODE. Older versions ignore this attribute.
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(frame, 20, ctypes.byref(use_dark), ctypes.sizeof(use_dark))
+        except (AttributeError, OSError, ValueError):
+            pass
 
-def draw_marks(root, style, colors: dict) -> None:
-    """The tick of "clam" is an X, which reads as a no: the Windows one is used instead."""
-    for name in ("Checkbutton", "Radiobutton"):
-        style.element_create(f"Native.{name}", "from", "vista", f"{name}.indicator")
-        style.layout(f"T{name}", [(f"{name}.padding", {"sticky": "nswe", "children": [
-            (f"Native.{name}", {"side": "left", "sticky": ""}),
-            (f"{name}.focus", {"side": "left", "sticky": "w", "children": [
-                (f"{name}.label", {"sticky": "nswe"})]})]})])
-        style.configure(f"T{name}", padding=(0, 2))
-        style.map(f"T{name}", background=[("active", colors["bg"])])
+    root.bind_class("Tk", "<Map>", dark_caption, add="+")
+    root.bind_class("Toplevel", "<Map>", dark_caption, add="+")
 
 
 # ───────────────────────── RustDesk ─────────────────────────
@@ -484,24 +496,39 @@ def is_registered(name: str) -> bool:
     return False
 
 
-def install_tool(tool, log) -> str:
+def install_tool(tool, log, cancel=None) -> str:
     """Install the program with winget. Returns the explanation of the error, or ""."""
     if tool.folder == "TightVNC" and is_registered("TightVNC"):
         # Installing again with only the viewer would remove the server from those who use it.
         return ("it appears to be installed, but tvnviewer.exe cannot be found. Use "
                 "\"Choose the file…\", or add the Viewer with TightVNC's installer.")
-    try:
-        proc = subprocess.Popen(install_command(tool), stdin=subprocess.DEVNULL,
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                **POPEN)
-    except OSError as exc:
-        return f"winget could not be started ({exc})."
-    for raw in proc.stdout:
-        # Progress bars use block characters and carriage returns: they are skipped.
-        line = raw.decode("utf-8", "replace").split("\r")[-1].strip()
-        if re.search(r"\w{2}", line) and not re.search(r"[█▒]", line):
-            log(line)
-    code = proc.wait() & 0xFFFFFFFF
+    # A child installer may keep stdout open after winget exits. Wait for the
+    # actual process, never for EOF on an inherited pipe.
+    with tempfile.TemporaryFile() as output:
+        try:
+            proc = subprocess.Popen(install_command(tool), stdin=subprocess.DEVNULL,
+                                    stdout=output, stderr=subprocess.STDOUT, **POPEN)
+        except OSError as exc:
+            return f"winget could not be started ({exc})."
+        for _ in range(1200):  # five minutes
+            if cancel is not None and cancel.is_set():
+                break
+            try:
+                proc.wait(timeout=0.25)
+                break
+            except subprocess.TimeoutExpired:
+                continue
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+            reason = "cancelled" if cancel is not None and cancel.is_set() else "timed out"
+            return f"winget {reason}. Check any Windows installer still open and click Check again."
+        code = proc.returncode & 0xFFFFFFFF
+        output.seek(0)
+        for raw in output:
+            line = raw.decode("utf-8", "replace").split("\r")[-1].strip()
+            if re.search(r"\w{2}", line) and not re.search(r"[█▒]", line):
+                log(line)
     if not code:
         return ""
     return INSTALL_ERRORS.get(code, f"winget stopped with error 0x{code:08X}. "

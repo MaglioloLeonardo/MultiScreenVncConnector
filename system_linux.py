@@ -932,13 +932,13 @@ def _tune_toolkit(root: tk.Misc, colors: dict, ui_font: str, log_font: str) -> N
     tkfont.nametofont("TkCaptionFont").configure(size=10, weight="normal")      # the text of message boxes
     root.tk_setPalette(background=colors["bg"], foreground=colors["text"], activeBackground=colors["hover"],
                        activeForeground=colors["text"], selectColor=colors["accent"],
-                       selectBackground=colors["accent"], selectForeground="#ffffff",
+                       selectBackground=colors["accent"], selectForeground=colors["on_accent"],
                        highlightBackground=colors["bg"], highlightColor=colors["accent"],
                        insertBackground=colors["text"])
     for option, value in {"background": colors["card"], "relief": "solid", "borderWidth": 1,
                           "activeBorderWidth": 4, "activeRelief": "flat"}.items():
         root.option_add(f"*Menu.{option}", value)
-    root.option_add("*Entry.background", colors["card"])
+    root.option_add("*Entry.background", colors["field"])
 
 
 _family = {"text": "TkDefaultFont", "fixed": "TkFixedFont"}

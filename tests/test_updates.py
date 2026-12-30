@@ -4,6 +4,7 @@ import io
 import json
 import os
 import tempfile
+import threading
 import unittest
 import zipfile
 from pathlib import Path
@@ -29,7 +30,7 @@ class Updates(unittest.TestCase):
         self.window.closing = self.window.updating = False
         self.window.log = mock.Mock()
         self.window._ask_update = mock.Mock(return_value="later")
-        self.update = updater.Update("1.2.3", "/zipball/" + "a" * 40)
+        self.update = updater.Update("1.2.3", "/archive/" + "a" * 40 + ".zip")
 
     def test_skip_is_specific_and_manual_check_ignores_it(self):
         win = self.window
@@ -93,11 +94,12 @@ class Updates(unittest.TestCase):
         base = "https://api.github.com/repos/MaglioloLeonardo/MultiScreenVncConnector"
         with mock.patch.dict(os.environ, {"GH_TOKEN": "ignored", "GITHUB_TOKEN": "ignored"}), \
                 mock.patch.object(updater, "build_opener") as opener:
-            for path in ("/git/ref/heads/main", "/contents/version.py?ref=abc", "/zipball/abc",
-                         "/releases/latest", "/releases/assets/1"):
+            for path in ("/git/ref/heads/main", "/contents/version.py?ref=abc", "/archive/abc.zip",
+                         "/releases/latest", "/releases/download/v2.1.3/vnc-tunnel-manager"):
                 updater.request(path)
                 req = opener.return_value.open.call_args.args[0]
-                self.assertEqual(req.full_url, base + path)
+                site = updater.WEB if path.startswith(("/archive/", "/releases/download/")) else base
+                self.assertEqual(req.full_url, site + path)
                 self.assertIsNone(req.get_header("Authorization"))
                 self.assertIsNone(req.get_header("Cookie"))
         redirect = updater.GithubRedirect()
@@ -156,7 +158,7 @@ class Updates(unittest.TestCase):
         self.assertEqual(request.call_args_list, [
             mock.call("/git/ref/heads/main"),
             mock.call("/contents/version.py?ref=" + sha, "application/vnd.github.raw+json"),
-            mock.call("/zipball/" + sha, "application/vnd.github+json"),
+            mock.call("/archive/" + sha + ".zip", "application/octet-stream"),
         ])
         self.assertEqual(self.target.read_text(), "# previous version")
         with mock.patch.object(updater.os, "execv") as restart, \
@@ -203,11 +205,106 @@ class Updates(unittest.TestCase):
             for platform, index in (("linux", 1), ("win32", 2)):
                 with mock.patch.object(updater.sys, "platform", platform):
                     release = updater.latest(frozen=True)
-                self.assertEqual(release.path, "/releases/assets/" + str(index))
+                self.assertEqual(release.path, "/releases/download/v2.0.0/" + assets[index - 1]["name"])
         with mock.patch.object(updater, "request", return_value=io.BytesIO(b"corrupt")), \
                 self.assertRaises(updater.UpdateError):
             updater.prepare(release, self.target)
         self.assertEqual(self.target.read_text(), "# previous version")
+
+    def test_progress_with_known_and_unknown_lengths_and_incomplete_body(self):
+        for size in (0, 130000, 135000):
+            data = io.BytesIO(b"x" * 130000)
+            data.headers = {"Content-Length": str(size)} if size else {}
+            progress = mock.Mock()
+            with mock.patch.object(updater, "request", return_value=data):
+                if size > 130000:
+                    with self.assertRaises(updater.UpdateError):
+                        updater.prepare(self.update, self.target, progress=progress)
+                    self.assertEqual(self.target.read_text(), "# previous version")
+                    self.assertFalse(list(self.root.glob(".vtm-update-*")))
+                else:
+                    updater.download(self.update, self.root / str(size), progress)
+            progress.assert_any_call("Downloading", 65536, size)
+            progress.assert_called_with("Downloading", 130000, size)
+
+    def test_cancel_during_transfer_discards_partial_file(self):
+        job = updater.UpdateJob(self.update)
+        def progress(stage, received=0, total=0):
+            if received:
+                job.cancel()
+            job.report(stage, received, total)
+        with mock.patch.object(updater, "request", return_value=self.archive()), \
+                self.assertRaisesRegex(updater.UpdateError, "cancelled"):
+            updater.prepare(self.update, self.target, progress=progress)
+        self.assertEqual(list(self.root.iterdir()), [self.target])
+        self.assertEqual(self.target.read_text(), "# previous version")
+
+    def test_stalled_worker_is_released_and_late_install_is_discarded(self):
+        win = self.window
+        job = win.updating = updater.UpdateJob(self.update)
+        win._hide_progress = mock.Mock()
+        start = threading.Event()
+        release = threading.Event()
+        work = self.root / "download"
+        work.mkdir()
+        def slow(*args, **kwargs):
+            start.set()
+            release.wait(5)
+            return updater.Installation(self.root, work, [], False)
+        with mock.patch.object(updater, "prepare", side_effect=slow), \
+                mock.patch.object(app.messagebox, "showerror") as error:
+            thread = threading.Thread(target=job.run)
+            thread.start()
+            try:
+                self.assertTrue(start.wait(2))
+                job.report("Downloading", 42, 100)
+                with mock.patch.object(updater.time, "monotonic", return_value=job.status[3] + 1):
+                    win._poll_update(job, True)
+                self.assertFalse(win.updating)
+                error.assert_called_once()
+            finally:
+                release.set()
+                thread.join(2)
+        self.assertTrue(job.done.is_set())
+        self.assertIsNone(job.result)
+        self.assertFalse(work.exists())
+
+    def test_worker_deadline_and_failure_during_startup_check(self):
+        job = updater.UpdateJob(self.update)
+        with mock.patch.object(updater, "prepare", side_effect=updater.subprocess.TimeoutExpired("probe", 60)):
+            job.run()
+        self.assertTrue(job.done.is_set())
+        self.assertIn("did not start", job.error)
+        job.report("Downloading", 80, 100)
+        with mock.patch.object(updater.time, "monotonic", return_value=job.started + 901):
+            job.report("Downloading", 81, 100)
+            self.assertTrue(job.timed_out())
+
+    def test_completed_check_never_waits_forever_for_setup_dialog(self):
+        win = self.window
+        job = win.updating = updater.UpdateJob()
+        job.result = self.update
+        job.done.set()
+        win._hide_progress = win._show_progress = win._fit = win._later = mock.Mock()
+        win.update_panel = mock.Mock()
+        win.master.tk.call.return_value = ".setup"
+        win._poll_update(job, True)
+        with mock.patch.object(updater.time, "monotonic", return_value=job.status[3] + 1):
+            win._poll_update(job, True)
+        self.assertFalse(win.updating)
+        win._ask_update.assert_not_called()
+        win.update_button.configure.assert_any_call(state="normal", text="Update…")
+
+    def test_setup_failure_always_releases_the_install_button(self):
+        setup = app.SetupWindow.__new__(app.SetupWindow)
+        setup.stop_install = threading.Event()
+        setup.messages = app.queue.Queue()
+        with mock.patch.object(app.system, "install_tool", create=True, side_effect=OSError("test")):
+            setup._install_worker([app.PLINK])
+        self.assertEqual(setup.messages.get_nowait()[0], "text")
+        kind, errors = setup.messages.get_nowait()
+        self.assertEqual(kind, "done")
+        self.assertIn("OSError", errors[0])
 
     def test_previous_preferences_override_new_defaults(self):
         settings = self.window.settings

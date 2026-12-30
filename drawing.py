@@ -44,18 +44,18 @@ def make_dot(root: tk.Misc, background: str, color: str, size: int) -> tk.PhotoI
 
 
 def make_switch(root: tk.Misc, background: str, color: str, on: bool) -> tk.PhotoImage:
-    """A pill with a white knob, on the right when it is on."""
+    """A pill with a contrasting knob, on the right when it is on."""
     height = max(12, round(root.winfo_fpixels("1i") / 96 * 16))
     width, gap, radius = height * 2 - height // 4, height // 7 + 1, height / 2
     knob = width - radius if on else radius
     return paint(root, width + height // 2, height, background,         # some room before the text
                  (color, segment(radius, radius, width - radius, radius, radius)),
-                 ("#ffffff", segment(knob, radius, knob, radius, radius - gap)))
+                 ("#10151e" if on else "#afbed1", segment(knob, radius, knob, radius, radius - gap)))
 
 
 def icon_parts(colors: dict) -> tuple:
     """A screen with a green dot inside, 32 by 32: rectangles, from the first to the last to draw."""
-    screen = ((colors["accent"], (2, 5, 30, 24)), ("#ffffff", (4, 7, 28, 22)),
+    screen = ((colors["accent"], (2, 5, 30, 24)), (colors["bg"], (4, 7, 28, 22)),
               (colors["accent"], (13, 24, 19, 27)), (colors["accent"], (9, 27, 23, 29)))
     return screen + tuple((colors["ok"], (16 - half, 9 + y, 16 + half, 10 + y))
                           for y, half in enumerate((2, 4, 4, 5, 5, 5, 5, 4, 4, 2)))
@@ -68,7 +68,7 @@ def make_icon(root: tk.Misc, colors: dict) -> tk.PhotoImage:
     return icon
 
 
-# ───────────────────────── Check boxes and radio buttons, on Linux ─────────────────────────
+# ───────────────────────── Check boxes and radio buttons ─────────────────────────
 def make_mark(root: tk.Misc, colors: dict, round_one: bool, on: bool) -> tk.PhotoImage:
     """A check box or a radio button, with some room before the text."""
     size = max(13, round(root.winfo_fpixels("1i") / 96 * 15))
