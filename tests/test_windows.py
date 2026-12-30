@@ -83,20 +83,22 @@ class WindowsLaunch(unittest.TestCase):
         self.assertEqual((self.root / self.name).read_bytes(), b"new")
         self.assertFalse(self.work.exists())
 
-    @unittest.skipUnless(sys.platform == "win32", "Needs Windows DPAPI and Tk")
-    def test_token_and_window_on_windows(self):
+    @unittest.skipUnless(sys.platform == "win32", "Needs Windows and Tk")
+    def test_public_updates_and_window_on_windows(self):
         settings = app.Settings(self.root / "settings.json")
-        settings["github_token"] = app.system.encrypt(updater.TOKEN_KEY, "testing-token")
-        self.assertNotIn("testing-token", settings.path.read_text())
-        settings = app.Settings(settings.path)
         with mock.patch.object(app, "RUSTDESK_DIR", self.root), \
                 mock.patch.object(app, "missing_tools", return_value=[]), \
-                mock.patch.object(app.TunnelManagerApp, "check_updates"), \
+                mock.patch.object(app.TunnelManagerApp, "_update_worker") as worker, \
                 mock.patch.object(app.TunnelManagerApp, "_refresh_viewers"):
             root = app.tk.Tk()
             win = app.TunnelManagerApp(root, settings)
             try:
-                self.assertEqual(win._github_token(), "testing-token")
+                ready = app.tk.BooleanVar(root)
+                root.after(650, ready.set, True)
+                root.wait_variable(ready)
+                worker.assert_called_once_with(False)
+                win.update_button.invoke()
+                worker.assert_called_with(True)
                 self.assertEqual(list(win.rows), [102, 103, 104, 105])
                 self.assertFalse(win.auto_var.get())
                 self.assertTrue(win.update_button.winfo_ismapped())

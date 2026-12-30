@@ -168,7 +168,6 @@ class Settings:
         "auto_reconnect": False,
         "show_remote_cursor": False,
         "skip_version": "",
-        "github_token": "",
         "names": {},            # "102" -> name chosen by the user
         "compression": {},      # "102" -> False where the user turned it off
         "user": "",             # the user name on the server; empty until it is asked
@@ -1555,7 +1554,6 @@ class TunnelManagerApp:
         self.setup: SetupWindow | None = None
         self.closing = False
         self.updating = False
-        self.token = ""
         self.installation = None
 
         master.title(APP_NAME)
@@ -1953,63 +1951,18 @@ class TunnelManagerApp:
         self.render()
 
     # ── GitHub updates ──
-    def _github_token(self) -> str:
-        if self.token:
-            return self.token
-        saved = self.settings["github_token"]
-        if saved:
-            try:
-                self.token = system.decrypt(updater.TOKEN_KEY, saved)
-            except (OSError, ValueError):
-                self.log("The saved GitHub token could not be opened.")
-        return self.token or os.getenv("GH_TOKEN", "").strip() or os.getenv("GITHUB_TOKEN", "").strip()
-
-    def change_token(self) -> bool:
-        parent = self.setup if self.setup and self.setup.winfo_exists() else self.master
-        value = simpledialog.askstring("GitHub updates",
-            "Enter a GitHub token with read access to repository contents.\n"
-            "Leave it empty to forget the saved token.", show="*", parent=parent)
-        if value is None:
-            return False
-        self.token = value.strip()
-        if not self.token:
-            system.forget(updater.TOKEN_KEY, self.settings["github_token"])
-            self._save("github_token", "")
-            self.update_button.configure(text="Update · Set token…")
-            return False
-        try:
-            saved = system.encrypt(updater.TOKEN_KEY, self.token)
-        except OSError:
-            saved = ""
-        if saved.startswith("plain:"):        # never persist a GitHub token in plaintext
-            saved = ""
-        self._save("github_token", saved)
-        self.update_button.configure(text="Update…")
-        if not saved or self.settings.problem:
-            messagebox.showwarning(APP_NAME, "The token is available only until you quit. "
-                "To check at every startup, unlock the desktop keyring or set GH_TOKEN.", parent=parent)
-        return True
-
     def check_updates(self, manual=True) -> None:
-        if self.updating:
-            return
-        if not self._github_token():
-            if not manual:
-                self.update_button.configure(text="Update · Set token…")
-                return
-            if not self.change_token():
-                return
-        self._update_worker(manual)
+        if not self.updating:
+            self._update_worker(manual)
 
     def _update_worker(self, manual, update=None) -> None:
         self.updating = True
-        token = self._github_token()
         self.update_button.configure(text="Downloading…" if update else "Checking…", state="disabled")
 
         def run():
             result, error = None, ""
             try:
-                result = updater.prepare(update, token) if update else updater.latest(token)
+                result = updater.prepare(update) if update else updater.latest()
             except updater.UpdateError as exc:
                 error = str(exc)
             except Exception as exc:
@@ -2033,8 +1986,7 @@ class TunnelManagerApp:
             self.log(error)
             self.update_button.configure(text="Update · Retry…")
             if manual:
-                messagebox.showerror("GitHub updates", error + "\n\nYou can change the GitHub token "
-                                    "in Required programs.", parent=self.master)
+                messagebox.showerror("GitHub updates", error, parent=self.master)
         elif isinstance(result, updater.Installation):
             self.installation = result
             self.quit()
@@ -2828,12 +2780,10 @@ class SetupWindow(tk.Toplevel):
 
         buttons = ttk.Frame(outer)
         buttons.grid(row=12, column=0, sticky="e", pady=(px(14), 0))
-        ttk.Button(buttons, text="GitHub token…", command=self.app.change_token).grid(
-            row=0, column=0, padx=(0, px(6)))
         self.again = ttk.Button(buttons, text="Check again", command=self.refresh)
-        self.again.grid(row=0, column=1, padx=(0, px(6)))
+        self.again.grid(row=0, column=0, padx=(0, px(6)))
         self.main = ttk.Button(buttons, style="Primary.TButton")
-        self.main.grid(row=0, column=2)
+        self.main.grid(row=0, column=1)
 
     def missing(self) -> list[Tool]:
         return missing_tools(self.app.settings)

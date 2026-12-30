@@ -9,14 +9,12 @@ address and the passwords are in a separate file.
 
 ## GitHub updates
 
-Click **Update…** to enter a GitHub token with **Contents** read access to this repository.
-You can replace it or forget it under **Required programs… → GitHub token…**. Windows protects it
-with the user's account. Linux uses the desktop keyring. If secure storage is unavailable, the
-token lasts for the current session only. The program can also read `GH_TOKEN` or `GITHUB_TOKEN`
-from its environment. Keep the token out of the source tree and the server's connection file.
+The program checks the public [MultiScreenVncConnector repository](https://github.com/MaglioloLeonardo/MultiScreenVncConnector)
+at every start. No GitHub account, token or configuration is needed. The updater ignores any
+GitHub credentials saved by earlier versions or set in the environment.
 
-With a token configured, the program checks GitHub at every start. **Later** and closing the
-question keep the reminder for the next start. **Skip this version** suppresses just that version.
+**Later** and closing the question keep the reminder for the next start.
+**Skip this version** suppresses just that version.
 **Update…** always checks again, including a skipped version. Installing restarts the program.
 If you have tunnels open, you can still cancel before they close.
 
@@ -242,9 +240,9 @@ python3 -m venv ~/vtm
 
 ## Building the programs
 
-For each new version, increase `VERSION` in `version.py` (three numbers, for example `2.1.1`).
+For each new version, increase `VERSION` in `version.py` (three numbers, for example `2.1.2`).
 Push the version change together with the runtime files to `main`. Build both executables from
-that commit and publish a stable release tagged `v2.1.1` with `VNC.Tunnel.Manager.exe` and
+that commit and publish a stable release tagged `v2.1.2` with `VNC.Tunnel.Manager.exe` and
 `vnc-tunnel-manager`. The tag and embedded version must agree. Keep the `--check-install` startup
 check compatible with older updaters.
 

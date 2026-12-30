@@ -1,4 +1,4 @@
-"""Authenticated GitHub updates. Download and validate before touching an installation."""
+"""Public GitHub updates. Download and validate before touching an installation."""
 from __future__ import annotations
 
 import hashlib
@@ -22,12 +22,11 @@ from version import VERSION
 API = "https://api.github.com/repos/MaglioloLeonardo/MultiScreenVncConnector"
 ENTRY = "vnc_tunnel_manager.pyw"
 MAX_BYTES = 300 * 1024 * 1024
-TOKEN_KEY = "GitHub updates"
 FROZEN = bool(getattr(sys, "frozen", False))
 
 
 class UpdateError(Exception):
-    """Messages safe to show in the window and log, without tokens or signed URLs."""
+    """Messages safe to show in the window and log, without signed download URLs."""
 
 
 class GithubRedirect(HTTPRedirectHandler):
@@ -39,26 +38,24 @@ class GithubRedirect(HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def request(path, token, accept="application/vnd.github+json"):
-    if not token or not token.isascii() or not token.isprintable():
-        raise UpdateError("Enter a valid GitHub token.")
+def request(path, accept="application/vnd.github+json"):
+    """Read from the fixed public repository without any GitHub credentials."""
     req = Request(API + path, headers={"Accept": accept, "User-Agent": "VncTunnelManager/" + VERSION})
-    # urllib drops unredirected headers when it follows the signed asset/archive URL.
-    req.add_unredirected_header("Authorization", "Bearer " + token)
     try:
         return build_opener(GithubRedirect()).open(req, timeout=20)
     except HTTPError as exc:
         with exc:
-            if exc.code in (401, 403, 404):
-                raise UpdateError(f"GitHub HTTP {exc.code}. Check token access to repository contents "
-                                  "and availability of the version on GitHub.") from None
+            if exc.code in (403, 429):
+                raise UpdateError(f"GitHub limited update requests (HTTP {exc.code}). Try again later.") from None
+            if exc.code in (401, 404):
+                raise UpdateError("The public repository or requested version is unavailable on GitHub.") from None
             raise UpdateError(f"GitHub returned HTTP {exc.code}.") from None
     except OSError:
         raise UpdateError("Could not reach GitHub. Check the network and try again.") from None
 
 
-def metadata(path, token):
-    with request(path, token) as stream:
+def metadata(path):
+    with request(path) as stream:
         return json.loads(stream.read(4 * 1024 * 1024))
 
 
@@ -84,19 +81,19 @@ class Update:
     size: int = 0
 
 
-def latest(token, frozen=FROZEN) -> Update | None:
+def latest(*, frozen=FROZEN) -> Update | None:
     if not frozen:
         # Pin both reads to one commit even if main changes while the question is open.
-        sha = metadata("/commits/main", token)["sha"]
+        sha = metadata("/git/ref/heads/main")["object"]["sha"]
         if not re.fullmatch("[0-9a-f]{40}", sha):
             raise UpdateError("Invalid GitHub commit.")
-        with request("/contents/version.py?ref=" + sha, token, "application/vnd.github.raw+json") as stream:
+        with request("/contents/version.py?ref=" + sha, "application/vnd.github.raw+json") as stream:
             version = source_version(stream.read(1024))
         if version_number(version) > version_number(VERSION):
             return Update(version, "/zipball/" + sha)
         return None
 
-    release = metadata("/releases/latest", token)
+    release = metadata("/releases/latest")
     if release.get("draft") or release.get("prerelease"):
         return None
     number = version_number(release["tag_name"])
@@ -113,10 +110,10 @@ def latest(token, frozen=FROZEN) -> Update | None:
     raise UpdateError(f"Release {version} has no {name}.")
 
 
-def download(update, token, target):
+def download(update, target):
     digest = hashlib.sha256()
     accept = "application/octet-stream" if update.digest else "application/vnd.github+json"
-    with request(update.path, token, accept) as stream, target.open("xb") as out:
+    with request(update.path, accept) as stream, target.open("xb") as out:
         while chunk := stream.read(1024 * 1024):
             if out.tell() + len(chunk) > MAX_BYTES:
                 raise UpdateError("The download is too large.")
@@ -236,7 +233,7 @@ Start-Process -FilePath $env:VTM_DEST
             os.execv(sys.executable, args)
 
 
-def prepare(update, token, target=None) -> Installation:
+def prepare(update, target=None) -> Installation:
     """Stage next to the destination on the same filesystem for atomic replacements."""
     if target is None:
         target = Path(sys.executable) if FROZEN else Path(__file__).with_name(ENTRY)
@@ -247,12 +244,12 @@ def prepare(update, token, target=None) -> Installation:
         folder = work / "new"
         folder.mkdir()
         if update.digest:
-            download(update, token, folder / target.name)
+            download(update, folder / target.name)
             (folder / target.name).chmod(0o755)
             files = [target.name]
         else:
             archive = work / "sources.zip"
-            download(update, token, archive)
+            download(update, archive)
             files = extract_sources(archive, folder, update.version)
         command = [str(folder / target.name)] if update.digest else [sys.executable, "-B", str(folder / ENTRY)]
         probe = subprocess.run([*command, "--check-install", update.version], cwd=folder, timeout=60,
