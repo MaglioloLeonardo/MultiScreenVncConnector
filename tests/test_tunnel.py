@@ -77,10 +77,11 @@ class Tunnel:
         self.events = queue.Queue()
         self.log = []
         app.SERVER.ssh_port = server.port
+        self.job = app.system.ChildJob()
         self.session = app.Session(
             102, PLINK, host_key=lambda: server.fingerprint if key is None else key,
             auto_reconnect=lambda: reconnect, post=lambda _s, kind, value: self.events.put((kind, value)),
-            job=app.system.ChildJob(), previous=previous)
+            job=self.job, previous=previous)
         self.session.port = port or free_port()
         server.forward_map.setdefault(self.session.port, free_port())
         self.port = self.session.port
@@ -102,6 +103,8 @@ class Tunnel:
     def stop(self):
         self.session.stop()
         self.session.join(5)
+        if not self.session.alive():
+            self.job.close()
 
 
 @unittest.skipUnless(PLINK, "plink is not installed")

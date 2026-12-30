@@ -154,6 +154,13 @@ class Pointers:
                 try:
                     device = self.masters().get(self.name)
                     if device and (not self.id or device == self.id):
+                        # Let applications finish a drag even if SSH disconnected mid-click.
+                        chosen = Int()
+                        if self.mask and self.selected(d, 0, c.byref(chosen)) and chosen.value == device:
+                            for i in range(7):
+                                if self.mask & (1 << i):
+                                    self.button(d, i + 1, 0, 0)
+                            self.sync(d, 0)
                         change = Remove(XIRemoveMaster, device, XIFloating, 0, 0)
                         self.change(d, c.byref(change), 1)
                 finally:

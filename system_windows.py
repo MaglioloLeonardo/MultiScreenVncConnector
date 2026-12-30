@@ -168,6 +168,11 @@ class ChildJob:
         if self._handle:
             _kernel32.AssignProcessToJobObject(self._handle, int(proc._handle))
 
+    def close(self) -> None:
+        if self._handle:
+            _kernel32.CloseHandle(self._handle)
+            self._handle = None
+
 
 # ───────────────────────── Passwords ─────────────────────────
 class _Blob(ctypes.Structure):
