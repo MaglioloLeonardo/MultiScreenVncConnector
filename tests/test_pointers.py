@@ -10,6 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+import mpx_server as mpx
 import pointer_session as ps
 from test_tunnel import app, FakeSSHServer, PLINK
 from video_window import VideoOptions, VideoWindow, find_screen_script, video_script
@@ -119,6 +120,86 @@ class Protocol(unittest.TestCase):
             self.assertEqual(post.call_args.args[0], "pointer_error")
             self.assertTrue(session.stopped.is_set())
 
+    def test_drag_shortcut_and_text_order_under_heavy_motion(self):
+        session = ps.PointerSession(VideoOptions(102, 6002, ""), None, mock.Mock())
+        session.ready = True
+        session.send_key(True, 0xffe3)
+        session.send(41, 52, 1)
+        for pos in range(6000):
+            session.send(pos, 53, 1)
+        session.send(88, 52, 0)
+        session.send_key(False, 0xffe3)
+        session.send_text(232)
+        self.assertEqual([line for _, line in session.outgoing],
+                         [b"k 1 65507\n", b"41 52 1\n", b"5999 53 1\n", b"88 52 0\n", b"k 0 65507\n", b"t 232\n"])
+        session.close()
+        self.assertFalse(session.outgoing)
+
+    def test_server_keyboard_uses_shift_altgr_and_cleans_up_held_keys(self):
+        kb = mpx.Keyboard.__new__(mpx.Keyboard)
+        kb.display, kb.id, kb.held = 1, 21, {}
+        kb.maps = {(0, 0): {65: (38, True, False), 97: (38, False, False), 64: (47, False, True)}}
+        kb.maps[0, 2] = {201: (34, True, False)}
+        kb.lock_mods = mock.Mock(return_value=1)
+        kb.code = lambda d, sym: {kb.SHIFT: 50, kb.LEVEL3: 108, 0xffe3: 37}.get(sym, 0)
+        sent = []
+        kb.inject = lambda d, code, down, t: sent.append((code, down))
+        self.assertTrue(kb.text(65, 0, 0))
+        self.assertTrue(kb.text(64, 0, 0))
+        self.assertFalse(kb.text(233, 0, 0))
+        self.assertEqual(sent, [(50, 1), (38, 1), (38, 0), (50, 0),
+                                (108, 1), (47, 1), (47, 0), (108, 0)])
+        sent.clear()
+        kb.key(1, kb.SHIFT)
+        kb.key(1, kb.SHIFT)
+        kb.text(97, 0, 0)
+        kb.key(1, 0xffe3)
+        kb.release()
+        self.assertEqual(sent, [(50, 1), (50, 0), (38, 1), (38, 0), (50, 1),
+                                (37, 1), (37, 0), (50, 0)])
+        self.assertFalse(kb.held)
+        kb.lock_mods.assert_not_called()
+        self.assertTrue(kb.text(201, 0, 0))
+        self.assertEqual(kb.lock_mods.call_args_list, [mock.call(1, 21, 2, 2), mock.call(1, 21, 2, 0)])
+        self.assertEqual(sent[-4:], [(50, 1), (34, 1), (34, 0), (50, 0)])
+
+    def test_keyboard_focus_targets_the_client_inside_the_frame(self):
+        kb = mpx.Keyboard.__new__(mpx.Keyboard)
+        kb.display, kb.root, kb.id, kb.wm_state = 1, 23, 18, 1234
+        windows = {23: 31, 31: 47, 47: 52}
+
+        def translate(d, root, current, x, y, dx, dy, child):
+            child._obj.value = windows.get(current, 0)
+            return True
+
+        def properties(d, current, count):
+            count._obj.value = 1
+            return [1234] if current == 47 else [67]
+
+        kb.translate, kb.properties, kb.free = translate, properties, mock.Mock()
+        kb.get_focus, kb.set_focus = mock.Mock(), mock.Mock()
+        kb.focus(201, 111)
+        kb.get_focus.assert_called_once()
+        kb.set_focus.assert_called_once_with(1, 18, 47, 0)
+        self.assertEqual(kb.free.call_count, 2)
+
+    def test_focus_changes_on_click_only_and_does_not_follow_scroll_or_drag(self):
+        server = mpx.Pointers.__new__(mpx.Pointers)
+        server.id, server.display, server.mask, server.last_pos = 10, 1, 0, None
+        server.keyboard, server.move, server.button, server.check_selected = [mock.Mock() for _ in range(4)]
+        server.position = mock.Mock(return_value=(0, 0))
+        for line in (b"10 10 0", b"10 10 1", b"19 21 1", b"19 21 0", b"22 23 8", b"22 23 0", b"41 45 0",
+                     b"k 1 65507", b"k 0 65507", b"t 97"):
+            server.input(line)
+        server.keyboard.focus.assert_called_once_with(10, 10)
+        self.assertEqual(server.keyboard.key.call_args_list, [mock.call(1, 65507), mock.call(0, 65507)])
+        server.keyboard.text.assert_called_once_with(97, 0, 0)
+        self.assertEqual(server.move.call_count, 4)
+        server.id = 0
+        for line in (b"10 10 0", b"k 1 65507", b"t 97"):
+            with self.assertRaises(ValueError):
+                server.input(line)
+
     def test_timeout_disables_input_and_closes_link(self):
         post = mock.Mock()
         session = ps.PointerSession(VideoOptions(102, 6002, ""), None, post)
@@ -168,6 +249,74 @@ class Viewer(unittest.TestCase):
         win = self.window(False)
         win.point((110, 120))
         win.rfb.pointer.assert_called_once_with(200, 200, 0)
+
+    def test_keys_text_and_cleanup_use_only_the_active_channel(self):
+        win = self.window()
+        pg = win.pg
+        pg.display.init()
+        self.addCleanup(pg.quit)
+        win.on_input(pg.event.Event(pg.KEYDOWN, key=pg.K_LCTRL, scancode=224, mod=pg.KMOD_CTRL))
+        win.on_input(pg.event.Event(pg.KEYDOWN, key=pg.K_c, scancode=6, mod=pg.KMOD_CTRL))
+        win.on_input(pg.event.Event(pg.KEYUP, key=pg.K_c, scancode=6))
+        win.on_input(pg.event.Event(pg.WINDOWFOCUSLOST))
+        self.assertFalse(win.down)
+        self.assertEqual(win.pointer_session.send_key.call_args_list,
+                         [mock.call(True, 0xffe3), mock.call(True, 99),
+                          mock.call(False, 99), mock.call(False, 0xffe3)])
+        with mock.patch.object(pg.key, "get_mods", return_value=0):
+            win.on_input(pg.event.Event(pg.TEXTINPUT, text="è@"))
+            self.assertEqual(win.pointer_session.send_text.call_args_list, [mock.call(232), mock.call(64)])
+            win.pointer_session.ready = False
+            win.on_input(pg.event.Event(pg.TEXTINPUT, text="x"))
+            win.on_input(pg.event.Event(pg.KEYDOWN, key=pg.K_LSHIFT, scancode=225, mod=pg.KMOD_SHIFT))
+            self.assertFalse(win.down)
+            self.assertEqual(win.pointer_session.send_text.call_count, 2)
+            shared = self.window(False)
+            shared.on_text("a")
+            self.assertEqual(shared.rfb.key.call_args_list, [mock.call(True, 97), mock.call(False, 97)])
+            observer = self.window(view_only=True)
+            observer.on_input(pg.event.Event(pg.TEXTINPUT, text="a"))
+            observer.pointer_session.send_text.assert_not_called()
+        win.rfb.key.assert_not_called()
+
+    def test_ignore_click_on_letterbox_but_release_drag_outside(self):
+        win = self.window()
+        pg = win.pg
+        for event in (pg.MOUSEBUTTONDOWN, pg.MOUSEBUTTONUP):
+            win.on_input(pg.event.Event(event, button=1, pos=(5, 5)))
+        win.pointer_session.send.assert_not_called()
+        win.on_input(pg.event.Event(pg.MOUSEBUTTONDOWN, button=1, pos=(35, 40)))
+        win.on_input(pg.event.Event(pg.MOUSEBUTTONUP, button=1, pos=(0, 0)))
+        self.assertEqual(win.pointer_session.send.call_args_list, [mock.call(50, 40, 1), mock.call(0, 0, 0)])
+
+    def test_tag_cache_and_labels_for_duplicate_logins(self):
+        win = self.window()
+        pg = win.pg
+        pg.font.init()
+        self.addCleanup(pg.font.quit)
+        win.screen = pg.Surface((420, 340))
+        win.label_font = pg.font.Font(None, 18)
+        first, second = "aaaaaaa11111", "bbbbbbb22222"
+        win.peers = [(first, "marta", 100, 145, 0), (second, "marta", 100, 160, 1)]
+        win.draw_pointers()
+        overlay = win.overlay
+        self.assertEqual(overlay.tags[first][0][2], " · 1")
+        self.assertEqual(overlay.tags[second][0][2], " · 2")
+        self.assertNotEqual(overlay.identities[first][1], overlay.identities[second][1])
+        tag = overlay.tags[second][1]
+        color = overlay.identities[second][1]
+        win.draw_pointers()
+        self.assertIs(overlay.tags[second][1], tag)
+        win.peers.pop(0)
+        win.draw_pointers()
+        self.assertEqual(overlay.identities[second][1], color)
+        self.assertEqual(overlay.tags[second][0][2], "")
+        self.assertNotIn(first, overlay.tags)
+        area = pg.Rect(0, 0, 400, 300)
+        occupied = [pg.Rect(370, 270, 25, 30)]
+        tag = overlay.place(area, occupied, (88, 27), 390, 285)
+        self.assertTrue(area.contains(tag))
+        self.assertFalse(tag.colliderect(occupied[0]))
 
     def test_render_two_peers_and_failure_on_static_frame(self):
         win = self.window()

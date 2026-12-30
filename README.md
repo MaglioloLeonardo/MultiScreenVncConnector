@@ -174,14 +174,18 @@ and is remembered. The built-in viewer handles both H.265 and ordinary VNC on Wi
 and Linux. Turning the option off restores the previous **Show remote cursor** setting.
 
 Your own pointer stays local. The other participants in this mode appear as colored arrows
-with their login and a short session ID, even when two people share a login. A ring shows
-a pressed button. **View only** shows those arrows without creating a mouse of its own.
-Ordinary VNC viewers continue to use the original shared mouse.
+with compact name tags. A number appears only for duplicate names. A ring indicates
+a pressed button. **View only** displays these arrows without sending input.
+Ordinary VNC viewers continue to use the original shared mouse and keyboard.
 
-Each interactive window gets a separate X11 master pointer. The users can move, click,
-drag and scroll at the same time. Keyboard input, application focus and the clipboard
-remain shared. Programs that keep only one active drag or grab input exclusively may
-limit what you can do simultaneously in that program.
+Each interactive viewer has a paired X11 pointer and keyboard. Click a window before
+typing. Moving over another window or scrolling leaves the keyboard on the window you
+clicked. Mouse events, keyboard shortcuts and text use the same ordered SSH channel.
+If the remote keyboard layout cannot type a character, the viewer shows a warning.
+
+The clipboard is shared. Some window managers and applications use a single focus,
+capture input exclusively or allow a single drag. Separate applications can work
+better than two fields in one application in those cases.
 
 The remote Linux display must support XInput 2 with multiple master pointers and XTEST.
 It needs Python 3.8 or later and the X libraries (`python3 libx11-6 libxi6 libxtst6` on
@@ -190,12 +194,12 @@ the viewer may retry as the display owner if that account is already configured.
 Use a tunnel opened by the manager with a verified host key and plink 0.77 or newer.
 A native Wayland session or a VNC-only endpoint cannot provide these devices.
 
-The viewer runs a temporary command over SSH. It sends mouse events and reads the names,
+The viewer runs a temporary command over SSH. It sends input events and reads the names,
 positions and pressed buttons of participating pointers on that display. The command
 opens no listening port. Closing a viewer removes its device. If the link goes silent,
-the command exits after 15 seconds without input or a heartbeat. A warning in the viewer
-means mouse control is suspended. Reopen the display to retry or turn off **Independent
-pointers** to use the shared mouse again.
+the command exits after 15 seconds without input or a heartbeat. Losing this channel
+suspends both keyboard and mouse input. Reopen the display to retry or turn off
+**Independent pointers** to use the shared controls again.
 
 ## Other controls
 

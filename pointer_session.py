@@ -1,8 +1,8 @@
-"""Independent pointer input and peer positions over a dedicated SSH channel."""
+"""Independent keyboard and pointer input and peer positions over a dedicated SSH channel."""
 from __future__ import annotations
 
+import collections
 import json
-import queue
 import re
 import secrets
 import shlex
@@ -12,7 +12,7 @@ from pathlib import Path
 
 SERVER = Path(__file__).with_name("mpx_server.py")
 USER = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}")
-UNAVAILABLE = "Separate mouse unavailable. Check X11, XInput 2, XTEST and Python 3 on the server."
+UNAVAILABLE = "Independent input unavailable. Check X11, XInput 2, XTEST and Python 3 on the server."
 
 
 def command(prefix, user, session, view_only):
@@ -45,7 +45,9 @@ class PointerSession:
     def __init__(self, options, start, post):
         self.options, self.start, self.post = options, start, post
         self.key = secrets.token_hex(6)
-        self.outgoing = queue.Queue(maxsize=128)
+        self.outgoing = collections.deque()
+        self.pending = threading.Condition()
+        self.last_mask = 0
         self.stopped = threading.Event()
         self.ready = False
         self.remote = None
@@ -80,6 +82,9 @@ class PointerSession:
                             break
                         if len(line) > 65536:
                             raise ValueError("Oversized response")
+                        if line.startswith(b"VTM:unmapped"):
+                            self.post("unmapped")
+                            continue
                         if not line.startswith(b"VTM:peers "):
                             continue
                         peers = parse(line[10:], self.key)
@@ -95,13 +100,13 @@ class PointerSession:
                         user, retried = denied, True  # one retry as a configured screen owner
                         continue
                     if remote.explain():
-                        detail = "Mouse SSH connection failed. Check your login and the server key."
+                        detail = "Input SSH connection failed. Check your login and the server key."
                     elif denied:
-                        detail = "Mouse access denied by X11. Check the display owner's permissions."
+                        detail = "Input access denied by X11. Check the display owner's permissions."
                     elif "VTM:noscreen" in notes:
                         detail = "Independent pointers need an accessible X11 display."
                     elif self.ready:
-                        detail = "Mouse disconnected. Reopen this display to reconnect."
+                        detail = "Keyboard and mouse disconnected. Reopen this display to reconnect."
                     break
                 finally:
                     remote.close()
@@ -113,28 +118,44 @@ class PointerSession:
     def _write(self, remote):
         try:
             while not self.stopped.is_set():
-                try:
-                    data = self.outgoing.get(timeout=2)
-                except queue.Empty:
-                    data = b".\n"
-                if data is None or self.stopped.is_set():
-                    return
+                with self.pending:
+                    self.pending.wait_for(lambda: self.outgoing or self.stopped.is_set(), timeout=2)
+                    if self.stopped.is_set():
+                        return
+                    data = b"".join(item for _, item in self.outgoing) or b".\n"
+                    self.outgoing.clear()
                 remote.stdin.write(data)
                 remote.stdin.flush()
         except (OSError, ValueError):
-            self._fail("Mouse link interrupted. Reopen this display to reconnect.")
+            self._fail("Input link interrupted. Reopen this display to reconnect.")
+
+    def _enqueue(self, line, motion=False):
+        if not self.ready or self.options.view_only or self.stopped.is_set():
+            return
+        with self.pending:
+            # Merge only adjacent moves. Preserve the coordinates of every click
+            # and the order of modifier keys, drags and button releases.
+            if motion and self.outgoing and self.outgoing[-1][0]:
+                self.outgoing.pop()
+            if len(self.outgoing) < 1024:
+                self.outgoing.append((motion, line.encode("ascii")))
+                self.pending.notify()
+                return
+        self._fail("Input link stalled. Reopen this display to reconnect.")
 
     def send(self, x, y, buttons):
-        if self.ready and not self.options.view_only and not self.stopped.is_set():
-            try:
-                self.outgoing.put_nowait(f"{x} {y} {buttons}\n".encode("ascii"))
-            except queue.Full:
-                # A dropped button-up could leave a drag active.
-                self._fail("Mouse link stalled. Reopen this display to reconnect.")
+        self._enqueue(f"{x} {y} {buttons}\n", motion=buttons == self.last_mask)
+        self.last_mask = buttons
+
+    def send_key(self, down, sym):
+        self._enqueue(f"k {int(down)} {sym}\n")
+
+    def send_text(self, sym):
+        self._enqueue(f"t {sym}\n")
 
     def check(self):
         if time.monotonic() > self.deadline:
-            self._fail("Mouse link timed out. Check SSH and reopen this display.")
+            self._fail("Input link timed out. Check SSH and reopen this display.")
 
     def _fail(self, detail):
         if not self.stopped.is_set():
@@ -145,9 +166,8 @@ class PointerSession:
         if not self.stopped.is_set():
             self.stopped.set()
             self.ready = False
-            try:
-                self.outgoing.put_nowait(None)
-            except queue.Full:
-                pass
+            with self.pending:
+                self.outgoing.clear()
+                self.pending.notify_all()
             if self.remote:
                 self.remote.close()

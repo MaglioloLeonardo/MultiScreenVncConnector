@@ -2,8 +2,8 @@
 
 With compression the whole display is one H.265 stream, made by the server's graphics card, which
 travels in an SSH session of its own. Without it, the images come from the VNC server: see
-rfb_images.py. The keyboard, clipboard and normal pointer use the VNC tunnel. Independent
-pointers use their own SSH channel to the same X11 display.
+rfb_images.py. Clipboard and ordinary input use the VNC tunnel. In independent mode each
+viewer sends keyboard and mouse events together over a dedicated SSH channel.
 
 It needs PyAV and pygame-ce, which are already inside the .exe.
 """
@@ -20,6 +20,7 @@ import threading
 import time
 from dataclasses import dataclass
 
+from cursor_overlay import CursorOverlay
 from pointer_session import PointerSession
 
 FPS = 30                # frames per second
@@ -364,7 +365,8 @@ class VideoWindow:
         self.start_pointer = start_pointer
         self.pointer_session = None
         self.peers = []
-        self.pointer_note = "Connecting separate mouse..." if options.independent_pointers else ""
+        self.overlay = None
+        self.pointer_note = "Connecting independent input..." if options.independent_pointers else ""
         self.stream = None
         self.user = options.user    # who captures the screen
         self.owner = None           # whose screen it is, when the server does not let `user` in
@@ -536,8 +538,9 @@ class VideoWindow:
                 if e.type == pg.MOUSEMOTION:
                     motion = e.pos
                     continue
-                if motion is not None and e.type in (pg.MOUSEBUTTONDOWN, pg.MOUSEBUTTONUP, pg.MOUSEWHEEL):
-                    self.point(motion)
+                if motion is not None and e.type in (pg.MOUSEBUTTONDOWN, pg.MOUSEBUTTONUP, pg.MOUSEWHEEL,
+                                                     pg.KEYDOWN, pg.KEYUP, pg.TEXTINPUT, pg.WINDOWFOCUSLOST):
+                    redraw |= self.point(motion)
                     motion = None
                 if e.type == pg.QUIT:
                     return
@@ -579,8 +582,12 @@ class VideoWindow:
         elif kind == "peers":
             self.peers = value
             self.pointer_note = ""
+        elif kind == "unmapped":
+            self.message = "Key unavailable on the remote keyboard layout."
+            self.message_until = time.monotonic() + 4
         elif kind == "pointer_error":
             self.peers = []
+            self.down.clear()
             self.buttons = 0
             self.pointer_note = value
         elif kind == "clip":
@@ -687,35 +694,9 @@ class VideoWindow:
         self.pg.display.flip()
 
     def draw_pointers(self) -> None:
-        pg, surface = self.pg, self.screen
-        left, top, width, height = self.view
-        area = surface.get_rect().clip(self.view)
-        surface.set_clip(area)
-        colors = ("#67dbff", "#ffba62", "#7bed9f", "#ff83b9", "#c5a5ff", "#ffed75")
-        arrow = [(0, 0), (1, 17), (5, 13), (9, 21), (13, 19), (9, 11), (16, 11)]
-        used = set()
-        for key, name, px, py, buttons in self.peers:
-            x, y = left + px * width // self.width, top + py * height // self.height
-            index = int(key, 16) % len(colors)
-            while index in used and len(used) < len(colors):
-                index = (index + 1) % len(colors)
-            used.add(index)
-            if not area.collidepoint(x, y):
-                continue
-            color = colors[index]
-            points = [(x + dx, y + dy) for dx, dy in arrow]
-            if buttons:
-                pg.draw.circle(surface, color, (x, y), 10, 2)
-            pg.draw.polygon(surface, "#101218", points, 3)
-            pg.draw.polygon(surface, color, points)
-            label = self.label_font.render(f" {name} · {key[:4]} ", True, "#101218", color)
-            rect = label.get_rect(topleft=(x + 14, y + 18))
-            if rect.right > area.right:
-                rect.right = x - 4
-            if rect.bottom > area.bottom:
-                rect.bottom = y - 4
-            surface.blit(label, rect.clamp(area))
-        surface.set_clip(None)
+        if self.overlay is None:
+            self.overlay = CursorOverlay(self.pg, self.label_font)
+        self.overlay.draw(self.screen, self.view, (self.width, self.height), self.peers)
 
     def paint_images(self) -> None:
         pg, images, (x, y, w, h) = self.pg, self.rfb.images, self.view
@@ -755,21 +736,42 @@ class VideoWindow:
         else:
             self.rfb.pointer(*self.pos, buttons)
 
+    def send_key(self, down: bool, sym: int) -> None:
+        if self.options.view_only or self.ending:
+            return
+        if self.options.independent_pointers:
+            if self.pointer_session:
+                self.pointer_session.send_key(down, sym)
+        else:
+            self.rfb.key(down, sym)
+
     def on_input(self, e) -> None:
         pg = self.pg
         if e.type == pg.KEYDOWN and e.key == pg.K_RETURN and e.mod & pg.KMOD_CTRL and e.mod & pg.KMOD_ALT:
             self.release_keys()
             self.full = not self.full
             self.open_window()
-        elif self.options.view_only:
+        elif self.options.view_only or self.ending:
             return
-        elif e.type == pg.MOUSEBUTTONDOWN and e.button <= 3:
+        elif e.type == pg.WINDOWFOCUSLOST:
+            self.release_keys()
+        elif self.options.independent_pointers and not (self.pointer_session and self.pointer_session.ready):
+            return
+        elif e.type == pg.MOUSEBUTTONDOWN and 1 <= e.button <= 3:
+            if self.options.fit and not pg.Rect(self.view).collidepoint(e.pos):
+                return
             self.buttons |= 1 << (e.button - 1)
             self.point(e.pos)
-        elif e.type == pg.MOUSEBUTTONUP and e.button <= 3:
+        elif e.type == pg.MOUSEBUTTONUP and 1 <= e.button <= 3:
+            if not self.buttons & (1 << (e.button - 1)):
+                return
             self.buttons &= ~(1 << (e.button - 1))
             self.point(e.pos)
         elif e.type == pg.MOUSEWHEEL:
+            if hasattr(e, "mouse_x") and hasattr(e, "mouse_y"):
+                self.point((e.mouse_x, e.mouse_y))
+            elif pg.display.get_surface() and pg.mouse.get_focused():
+                self.point(pg.mouse.get_pos())
             self.wheel(e.y, 8, 16)
             self.wheel(e.x, 64, 32)
         elif e.type == pg.KEYDOWN:
@@ -777,11 +779,9 @@ class VideoWindow:
         elif e.type == pg.KEYUP:
             sym = self.down.pop(e.scancode, None)
             if sym is not None:
-                self.rfb.key(False, sym)
+                self.send_key(False, sym)
         elif e.type == pg.TEXTINPUT:
             self.on_text(e.text)
-        elif e.type == pg.WINDOWFOCUSLOST:
-            self.release_keys()
         elif e.type == pg.WINDOWFOCUSGAINED:
             self.send_clipboard()
 
@@ -796,7 +796,7 @@ class VideoWindow:
         pg = self.pg
         if mods & (pg.KMOD_RALT | pg.KMOD_MODE):
             return False
-        return bool(mods & (pg.KMOD_CTRL | pg.KMOD_LALT))
+        return bool(mods & (pg.KMOD_CTRL | pg.KMOD_LALT | pg.KMOD_GUI))
 
     def on_key(self, e) -> None:
         pg = self.pg
@@ -811,25 +811,32 @@ class VideoWindow:
             ch = chr(e.key)
             sym = keysym_for(ch.upper() if e.mod & pg.KMOD_SHIFT else ch)
         self.down[e.scancode] = sym
-        self.rfb.key(True, sym)
+        self.send_key(True, sym)
 
     def on_text(self, text: str) -> None:
         if self.is_shortcut(self.pg.key.get_mods()):
             return
         for code, sym in list(self.down.items()):
             if sym in (0xFFE3, 0xFFE4, 0xFFE9):     # Ctrl/Alt that come from AltGr
-                self.rfb.key(False, sym)
+                self.send_key(False, sym)
                 del self.down[code]
+        if self.options.view_only or self.ending:
+            return
         for ch in text:
-            self.rfb.key(True, keysym_for(ch))
-            self.rfb.key(False, keysym_for(ch))
+            sym = keysym_for(ch)
+            if self.options.independent_pointers:
+                if self.pointer_session:
+                    self.pointer_session.send_text(sym)
+            else:
+                self.send_key(True, sym)
+                self.send_key(False, sym)
 
     def release_keys(self) -> None:
         if self.buttons:
             self.buttons = 0
             self.send_pointer(0)
         for sym in self.down.values():
-            self.rfb.key(False, sym)
+            self.send_key(False, sym)
         self.down.clear()
 
     def send_clipboard(self) -> None:
@@ -851,6 +858,7 @@ SPECIAL_KEYS = {
     "down": 0xFF54, "menu": 0xFF67, "enter": 0xFF8D,
     "left shift": 0xFFE1, "right shift": 0xFFE2,
     "left ctrl": 0xFFE3, "right ctrl": 0xFFE4, "left alt": 0xFFE9,
+    "left gui": 0xFFEB, "right gui": 0xFFEC, "left meta": 0xFFEB, "right meta": 0xFFEC,
     **{f"f{n}": 0xFFBD + n for n in range(1, 13)},
 }
 # Keypad with Num Lock off
