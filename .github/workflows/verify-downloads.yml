@@ -1,0 +1,136 @@
+name: Verify downloads and dark theme 2.1.3
+on:
+  push:
+    branches: [verify/downloads-2.1.3]
+permissions:
+  contents: read
+jobs:
+  packages:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2022
+            name: Windows
+            binary: dist/VNC.Tunnel.Manager.exe
+          - os: ubuntu-22.04
+            name: Linux
+            binary: vnc-tunnel-manager
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: '4f66b6ac8fa1ffa059f79cb4dfa89c716625787e'
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        if: runner.os == 'Windows'
+        with:
+          python-version: '3.12'
+      - name: Test Windows and build the executable
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          python -m pip install --only-binary=:all: pyinstaller av pygame-ce
+          if ($LASTEXITCODE -ne 0) { throw 'Dependency installation failed' }
+          .\windows\check.ps1
+      - name: Build Linux and run checks
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -eu
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends python3-venv python3-tk libpython3.10 binutils xdotool imagemagick xvfb xauth
+          export WORK="$RUNNER_TEMP/packaging"
+          sh linux/build.sh
+          ./vnc-tunnel-manager --check-install 2.1.3
+          export PYTHONPATH="$PWD/tests:$PWD" SDL_VIDEODRIVER=dummy PYGAME_HIDE_SUPPORT_PROMPT=1
+          "$WORK/venv/bin/python" -B -m unittest -v test_windows test_updates test_displays test_tunnel.Messages test_tunnel.SavedSettings test_tunnel.Unchanged test_rustdesk.SavedFile test_connection.File test_images.Decoder test_tunnel.RealPlink.test_opens_and_frees_the_port test_tunnel.RealPlink.test_no_reconnect_when_switched_off
+      - name: Click Update, verify progress and install a pinned public package in a temporary directory
+        shell: bash
+        run: |
+          set -eu
+          if [ "$RUNNER_OS" = Linux ]; then
+              run=(xvfb-run -a /usr/bin/python3)
+          else
+              run=(python)
+          fi
+          "${run[@]}" -B - <<'PY'
+          import base64, os, sys, tempfile, subprocess, threading, time
+          from pathlib import Path
+          from unittest import mock
+          sys.path.insert(0, "tests")
+          from test_tunnel import app
+          
+          updater = app.updater
+          windows = sys.platform == "win32"
+          asset = "VNC.Tunnel.Manager.exe" if windows else "vnc-tunnel-manager"
+          digest, size = ("e62e039da508670e6215c63c62f06528d800c0c6cbe263f0b3e37d2a1f10a17f", 74677195) if windows else ("20b88a7771d85e1ad8136677efe8ef943da29834f6ffbcb2fecc52413df1ba84", 78695712)
+          release = updater.Update("2.1.2", "/releases/download/v2.1.2/" + asset, digest, size)
+          original = updater.prepare
+          seen = []
+          errors = []
+          ready = threading.Event()
+          
+          def download(update, progress):
+              def notify(stage, count=0, total=0):
+                  progress(stage, count, total)
+                  if count > size * .45 and not ready.is_set():
+                      ready.wait(8)
+              return original(update, target, progress=notify)
+          
+          def click():
+              if errors:
+                  root.destroy()
+                  return
+              def widgets(top):
+                  for child in top.winfo_children():
+                      yield child
+                      yield from widgets(child)
+              for button in widgets(root):
+                  if isinstance(button, app.ttk.Button) and button.cget("text") == "Install and restart":
+                      seen.append("install")
+                      button.invoke()
+                      break
+              if not ready.is_set() and win.update_panel.winfo_ismapped() and "%" in win.update_status.cget("text"):
+                  if int(win.update_bar["value"]) > size * .4:
+                      seen.append(win.update_status.cget("text"))
+                      assert win.cancel_button.winfo_ismapped()
+                      root.update_idletasks()
+                      if not windows:
+                          png = subprocess.check_output(["import", "-window", str(root.winfo_id()), "-depth", "8", "png:-"],timeout=6)
+                          text = base64.b64encode(png).decode()
+                          for n in range(0,len(text),4000):
+                              print("PREVIEW_" + text[n:n+4000])
+                      ready.set()
+              root.after(100,click)
+          
+          with tempfile.TemporaryDirectory(prefix="VNC UI ") as tmp, mock.patch.object(app, "missing_tools", return_value=[]), mock.patch.object(app.TunnelManagerApp, "_refresh_viewers"), mock.patch.object(app.TunnelManagerApp, "scan_ports"), mock.patch.object(updater, "latest", return_value=release), mock.patch.object(updater,"prepare",side_effect=download), mock.patch.object(app.messagebox, "showerror", side_effect=lambda *a,**kw: errors.append(str(a))):
+              target = Path(tmp) / asset
+              target.write_bytes(b"old")
+              settings = app.Settings(Path(tmp) / "settings.json")
+              settings["user"] = "tester"
+              root = app.tk.Tk()
+              root.report_callback_exception = lambda typ, val, tb: errors.append(str(val))
+              win = app.TunnelManagerApp(root, settings)
+              win.viewers = {102: ("alice", "bob"),103: (),104: ("tester",),105: ()}
+              win.render()
+              root.after_cancel(win.timers["check_updates"])
+              root.after(150,win.update_button.invoke)
+              root.after(200,click)
+              root.after(95000,root.destroy)
+              root.mainloop()
+              print("UI steps",seen,errors)
+              assert not errors and seen[0] == "install" and ready.is_set() and win.installation
+              win.installation.replace()
+              win.installation.discard()
+              assert target.stat().st_size == size and app.Settings(settings.path)["user"] == "tester"
+              print("GUI download and installation OK", asset)
+          PY
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: VNC-Tunnel-Manager-${{ matrix.name }}-2.1.3
+          path: ${{ matrix.binary }}
+          if-no-files-found: error
+          retention-days: 30
