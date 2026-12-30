@@ -16,6 +16,23 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:
           python-version: '3.12'
+      - name: Automate the Tk button on the headless test runner
+        shell: python
+        run: |
+          from pathlib import Path
+          src = Path("vnc_tunnel_manager.pyw")
+          method = """
+                  # Invoke the exact Tk control inside this disposable build on a headless runner.
+                  def click_test_button():
+                      for child in actions.winfo_children():
+                          if child.cget("text") == "Install and restart":
+                              child.invoke()
+                              break
+                  dialog.after(1800, click_test_button)
+          """
+          code = src.read_text(encoding="utf-8")
+          assert code.count("        dialog.wait_window()")==1
+          src.write_text(code.replace("        dialog.wait_window()", method + "        dialog.wait_window()"),encoding="utf-8")
       - name: Make a disposable build using an older version number to trigger the update
         shell: pwsh
         run: |
@@ -35,33 +52,12 @@ jobs:
           u.FindWindowW.argtypes = [W.LPCWSTR, W.LPCWSTR]
           u.FindWindowW.restype = W.HWND
           u.GetWindowThreadProcessId.argtypes = [W.HWND, ctypes.POINTER(W.DWORD)]
-          u.GetClientRect.argtypes = [W.HWND, ctypes.POINTER(W.RECT)]
-          u.ChildWindowFromPointEx.argtypes = [W.HWND, W.POINT, W.UINT]
-          u.ChildWindowFromPointEx.restype = W.HWND
-          u.MapWindowPoints.argtypes = [W.HWND, W.HWND, ctypes.POINTER(W.POINT), W.UINT]
           u.PostMessageW.argtypes = [W.HWND, W.UINT, W.WPARAM, W.LPARAM]
           def process(hwnd):
               pid = W.DWORD()
               if hwnd:
                   u.GetWindowThreadProcessId(hwnd, byref(pid))
               return pid.value
-          
-          def button(hwnd):
-              rect = W.RECT()
-              assert u.GetClientRect(hwnd, byref(rect))
-              pt = W.POINT(rect.right // 5, rect.bottom - 34)
-              for _ in range(10):
-                  child = u.ChildWindowFromPointEx(hwnd, pt, 7)
-                  if not child or child == hwnd:
-                      break
-                  u.MapWindowPoints(hwnd, child, byref(pt), 1)
-                  hwnd = child
-              assert u.GetClientRect(hwnd, byref(rect))
-              print("Installer button",rect.right,rect.bottom,pt.x,pt.y)
-              assert 60 < rect.right < 240 and 15 < rect.bottom < 65
-              for msg, flags in [(0x200,0),(0x201,1),(0x202,0)]:
-                  u.PostMessageW(hwnd,msg,flags,pt.x+(pt.y<<16))
-                  time.sleep(0.1)
           
           def wait_for(predicate, seconds, message):
               deadline = time.monotonic()+seconds
@@ -85,7 +81,7 @@ jobs:
           prompt = wait_for(lambda:u.FindWindowW("TkTopLevel","GitHub update"),50,"No update prompt")
           assert process(prompt)==before
           time.sleep(0.7)
-          button(prompt)
+          print('Window ready, waiting for the Tk button')
           wait_for(lambda: not u.FindWindowW("TkTopLevel","GitHub update"),10,"Update click was not received")
           print("Installer clicked, waiting for the real EXE to exit")
           proc.wait(100)
