@@ -2,8 +2,8 @@
 
 With compression the whole display is one H.265 stream, made by the server's graphics card, which
 travels in an SSH session of its own. Without it, the images come from the VNC server: see
-rfb_images.py. Either way mouse, keyboard and clipboard go to the VNC server, through the tunnel that
-is already open.
+rfb_images.py. The keyboard, clipboard and normal pointer use the VNC tunnel. Independent
+pointers use their own SSH channel to the same X11 display.
 
 It needs PyAV and pygame-ce, which are already inside the .exe.
 """
@@ -19,6 +19,8 @@ import sys
 import threading
 import time
 from dataclasses import dataclass
+
+from pointer_session import PointerSession
 
 FPS = 30                # frames per second
 KEY_SECONDS = 10        # time between complete frames; 0 = all complete, much more bandwidth
@@ -46,10 +48,11 @@ class VideoOptions:
     fit: bool = True    # False = the display at its full size, even when it is larger than the window
     icon: tuple = ()    # of the window, 32 by 32: colours and corners of its rectangles
     show_remote_cursor: bool = False
+    independent_pointers: bool = False
 
 
 # ───────────────────────── Command run on the server ─────────────────────────
-def find_screen_script(disp: int, port: int) -> str:
+def find_screen_script(disp: int, port: int, *, pointer=False) -> str:
     """First part of the remote command: finds the X screen to capture.
 
     Its number may differ from the port's (port 6002 but screen :2, for example), so it is read from
@@ -59,6 +62,13 @@ def find_screen_script(disp: int, port: int) -> str:
     X lets in only those who have the screen's key, normally a file that only its own user can read.
     If no key works it writes whose screen it is, so that the program can try again as that user.
     """
+    probe = (
+        "DISPLAY=\"$D\" python3 -I -c 'import ctypes as c; x = c.CDLL(\"libX11.so.6\"); "
+        "x.XOpenDisplay.restype = c.c_void_p; exit_code = int(not x.XOpenDisplay(None)); "
+        "raise SystemExit(exit_code)'"
+        if pointer else
+        "ffmpeg -nostdin -hide_banner -loglevel error -f x11grab -video_size 16x16 -i $D -frames:v 1 -f null -"
+    )
     return (
         f"I=$(ss -Hltnp 'sport = :{port}' 2>/dev/null | grep -o 'pid=[0-9]*'"
         " | head -n 1 | cut -d= -f2); "
@@ -87,8 +97,7 @@ def find_screen_script(disp: int, port: int) -> str:
         "R=; for k in \"$A\" \"$K\" '' \"$HOME/.Xauthority\"; do "
         "unset XAUTHORITY; "
         "if [ -n \"$k\" ]; then [ -f \"$k\" ] && [ -r \"$k\" ] || continue; export XAUTHORITY=\"$k\"; fi; "
-        "W=$(ffmpeg -nostdin -hide_banner -loglevel error -f x11grab -video_size 16x16 -i $D"
-        " -frames:v 1 -f null - 2>&1) && { R=1; break; }; done; "
+        f"W=$({probe} 2>&1) && {{ R=1; break; }}; done; "
         "if [ -z \"$R\" ]; then "
         # The VNC server can see the screen, so its user is the right one.
         "U=$(ps -o user:32= -p ${I:-0} 2>/dev/null); "
@@ -106,7 +115,7 @@ def video_script(options: VideoOptions, remote_port: int, width: int, height: in
     limit = f"-maxrate {options.mbit}M -bufsize {max(1, options.mbit * 1000 // 4)}k"
     gop = FPS * KEY_SECONDS or 1
     ff = "ffmpeg -nostdin -hide_banner -loglevel error"
-    source = (f"-fflags nobuffer -f x11grab -draw_mouse {int(options.show_remote_cursor)} "
+    source = (f"-fflags nobuffer -f x11grab -draw_mouse {int(options.show_remote_cursor and not options.independent_pointers)} "
               f"-framerate {FPS} -video_size {width}x{height} -i $D")
     sample = "-f lavfi -i color=s=640x360:r=30 -frames:v 3"
     target = f"-an -g {gop} -bf 0 -flush_packets 1 -f hevc pipe:1"
@@ -340,7 +349,7 @@ class VideoWindow:
     `messages()` (lines the command writes on stderr), `explain()` (why SSH failed, if it did)
     and `close()`."""
 
-    def __init__(self, options: VideoOptions, remote_port: int, start_stream):
+    def __init__(self, options: VideoOptions, remote_port: int, start_stream, start_pointer=None):
         os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
         if sys.platform == "linux":
             # X11 even where there is Wayland, as for the main window: without this, SDL can also end up
@@ -352,6 +361,10 @@ class VideoWindow:
         import pygame
         self.av, self.pg = av, pygame
         self.options, self.remote_port, self.start_stream = options, remote_port, start_stream
+        self.start_pointer = start_pointer
+        self.pointer_session = None
+        self.peers = []
+        self.pointer_note = "Connecting separate mouse..." if options.independent_pointers else ""
         self.stream = None
         self.user = options.user    # who captures the screen
         self.owner = None           # whose screen it is, when the server does not let `user` in
@@ -380,7 +393,8 @@ class VideoWindow:
         pg = self.pg
         self.rfb = RfbInput(self.options.vnc_port, self.options.password,
                             lambda text: self.post("clip", text), lambda error: self.post("vnc_closed", error),
-                            self.options.images, self.new_image, self.options.show_remote_cursor)
+                            self.options.images, self.new_image,
+                            self.options.show_remote_cursor and not self.options.independent_pointers)
         self.width, self.height = self.rfb.width, self.rfb.height
         if not self.options.images:
             self.width, self.height = self.width & ~1, self.height & ~1         # H.265 wants even sizes
@@ -389,19 +403,30 @@ class VideoWindow:
             pg.font.init()
             self.wake = pg.event.custom_type()
             self.font = pg.font.Font(None, 24)
+            self.label_font = pg.font.Font(None, 18)
             self.set_icon()
             self.open_window()
             pg.key.set_repeat(400, 33)
             pg.key.start_text_input()
             if not self.options.images:
                 self.open_stream()
+            else:
+                self.open_pointer()
             self.loop()
         finally:
             self.release_keys()
+            if self.pointer_session:
+                self.pointer_session.close()
             self.rfb.close()
             if self.stream is not None:
                 self.stream.close()
             pg.quit()
+
+    def open_pointer(self) -> None:
+        if self.options.independent_pointers and self.pointer_session is None:
+            prefix = find_screen_script(self.options.disp, self.remote_port, pointer=True)
+            self.pointer_session = PointerSession(self.options, self.start_pointer, self.post)
+            self.pointer_session.open(prefix, self.user)
 
     def open_stream(self) -> None:
         if self.stream is not None:
@@ -528,6 +553,8 @@ class VideoWindow:
                     break
                 redraw |= self.on_message(kind, value)
             now = time.monotonic()
+            if self.pointer_session:
+                self.pointer_session.check()
             if self.ending and now > self.ending[0]:
                 if self.ending[1]:
                     raise self.ending[1]
@@ -549,6 +576,13 @@ class VideoWindow:
                 self.message = None
             if self.options.images:
                 self.follow_server()
+        elif kind == "peers":
+            self.peers = value
+            self.pointer_note = ""
+        elif kind == "pointer_error":
+            self.peers = []
+            self.buttons = 0
+            self.pointer_note = value
         elif kind == "clip":
             self.last_clip = value
             try:
@@ -564,12 +598,15 @@ class VideoWindow:
                 raise VideoError("The server needs FFmpeg with an H.265 encoder "
                                  "(hevc_nvenc, hevc_vaapi or libx265).")
             self.encoder = name
+            self.open_pointer()
             self.set_title()
             if name == "cpu":
                 why = re.sub(r"\[[^]]*\] *", "", why)
                 self.message = f"No GPU available on the server, using its CPU. {why}"[:90]
                 self.message_until = time.monotonic() + 10
         elif kind == "vnc_closed":
+            if self.pointer_session:
+                self.pointer_session.close()
             # Tunnel or display closed. If the line dropped, the program closes this window and
             # opens it again when the tunnel is back: it only has to find it still here.
             self.ending = (time.monotonic(), value) if value else (time.monotonic() + DROP_WAIT, None)
@@ -605,7 +642,7 @@ class VideoWindow:
         if (images.width, images.height) != (self.width, self.height):
             self.width, self.height = images.width, images.height
             self.open_window()
-        if images.cursor is not self.cursor:
+        if not self.options.independent_pointers and images.cursor is not self.cursor:
             self.cursor = images.cursor
             shape, spot = self.cursor
             pg.mouse.set_visible(shape is not None)
@@ -639,9 +676,46 @@ class VideoWindow:
             self.screen.blit(image, (x, y))
         else:
             self.screen.fill("black")
+        if self.peers:
+            self.draw_pointers()
+        if self.pointer_note:
+            area = self.screen.get_rect().inflate(-12, -8)
+            note = self.label_font.render(self.pointer_note, True, "#ffe199", "#202126", wraplength=max(1, area.w))
+            self.screen.blit(note, note.get_rect(bottomleft=area.bottomleft))
         if self.message:
             self.screen.blit(self.font.render(self.message, True, "white", "black"), (10, 10))
         self.pg.display.flip()
+
+    def draw_pointers(self) -> None:
+        pg, surface = self.pg, self.screen
+        left, top, width, height = self.view
+        area = surface.get_rect().clip(self.view)
+        surface.set_clip(area)
+        colors = ("#67dbff", "#ffba62", "#7bed9f", "#ff83b9", "#c5a5ff", "#ffed75")
+        arrow = [(0, 0), (1, 17), (5, 13), (9, 21), (13, 19), (9, 11), (16, 11)]
+        used = set()
+        for key, name, px, py, buttons in self.peers:
+            x, y = left + px * width // self.width, top + py * height // self.height
+            index = int(key, 16) % len(colors)
+            while index in used and len(used) < len(colors):
+                index = (index + 1) % len(colors)
+            used.add(index)
+            if not area.collidepoint(x, y):
+                continue
+            color = colors[index]
+            points = [(x + dx, y + dy) for dx, dy in arrow]
+            if buttons:
+                pg.draw.circle(surface, color, (x, y), 10, 2)
+            pg.draw.polygon(surface, "#101218", points, 3)
+            pg.draw.polygon(surface, color, points)
+            label = self.label_font.render(f" {name} · {key[:4]} ", True, "#101218", color)
+            rect = label.get_rect(topleft=(x + 14, y + 18))
+            if rect.right > area.right:
+                rect.right = x - 4
+            if rect.bottom > area.bottom:
+                rect.bottom = y - 4
+            surface.blit(label, rect.clamp(area))
+        surface.set_clip(None)
 
     def paint_images(self) -> None:
         pg, images, (x, y, w, h) = self.pg, self.rfb.images, self.view
@@ -669,9 +743,17 @@ class VideoWindow:
         px = int((pos[0] - x) * self.width / w)
         py = int((pos[1] - y) * self.height / h)
         self.pos = (min(max(px, 0), self.width - 1), min(max(py, 0), self.height - 1))
-        if not self.options.view_only:
-            self.rfb.pointer(*self.pos, self.buttons)
+        self.send_pointer(self.buttons)
         return self.view != before
+
+    def send_pointer(self, buttons: int) -> None:
+        if self.options.view_only or self.ending:
+            return
+        if self.options.independent_pointers:
+            if self.pointer_session:
+                self.pointer_session.send(*self.pos, buttons)
+        else:
+            self.rfb.pointer(*self.pos, buttons)
 
     def on_input(self, e) -> None:
         pg = self.pg
@@ -706,8 +788,8 @@ class VideoWindow:
     def wheel(self, steps: int, positive: int, negative: int) -> None:
         bit = positive if steps > 0 else negative
         for _ in range(min(abs(steps), 10)):
-            self.rfb.pointer(*self.pos, self.buttons | bit)
-            self.rfb.pointer(*self.pos, self.buttons)
+            self.send_pointer(self.buttons | bit)
+            self.send_pointer(self.buttons)
 
     def is_shortcut(self, mods: int) -> bool:
         """Ctrl or Alt pressed, but not AltGr (Windows sees it as Ctrl+Alt, Linux as a key of its own)."""
@@ -743,6 +825,9 @@ class VideoWindow:
             self.rfb.key(False, keysym_for(ch))
 
     def release_keys(self) -> None:
+        if self.buttons:
+            self.buttons = 0
+            self.send_pointer(0)
         for sym in self.down.values():
             self.rfb.key(False, sym)
         self.down.clear()

@@ -10,7 +10,8 @@ SYSTEM = {"libmvec.so.1", "libstdc++.so.6", "libgcc_s.so.1", "libz.so.1", "libfo
           "libX11.so.6", "libXext.so.6", "libXrender.so.1", "libXau.so.6", "libXdmcp.so.6",
           "libbsd.so.0", "libmd.so.0"}
 
-a = Analysis(["../vnc_tunnel_manager.pyw"], pathex=[os.getcwd()], datas=[("tools", "linux/tools"), ("../tools/*.txt", "tools")],
+a = Analysis(["../vnc_tunnel_manager.pyw"], pathex=[os.getcwd()], datas=[("tools", "linux/tools"), ("../tools/*.txt", "tools"),
+              ("../mpx_server.py", ".")],
              hiddenimports=["av", "pygame"], excludes=["numpy", "PIL", "system_windows"])
 a.binaries = [entry for entry in a.binaries if entry[0] not in SYSTEM]
 exe = EXE(PYZ(a.pure), a.scripts, a.binaries, a.datas, name="vnc-tunnel-manager", console=False)

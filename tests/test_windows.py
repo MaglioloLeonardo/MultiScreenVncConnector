@@ -127,5 +127,12 @@ class WindowsLaunch(unittest.TestCase):
                 self.assertIn("alice, bob", win.rows[102].viewers.cget("text"))
                 win.cursor_button.invoke()
                 self.assertTrue(win.settings["show_remote_cursor"])
+                win.independent_button.invoke()
+                self.assertTrue(win.settings["independent_pointers"])
+                self.assertTrue(win.cursor_button.instate(["disabled"]))
+                self.assertFalse(win.cursor_var.get())
+                win.independent_button.invoke()
+                self.assertFalse(win.settings["independent_pointers"])
+                self.assertTrue(win.cursor_var.get())
             finally:
                 win.quit()

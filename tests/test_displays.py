@@ -139,7 +139,7 @@ class Viewers(unittest.TestCase):
                 win._save.assert_called_with("show_remote_cursor", True)
                 self.assertEqual(list(win._reopen.call_args.args[0]), [102, 103])
                 self.assertTrue(app.builtin_viewer({"show_remote_cursor": True}, False))
-                self.assertEqual(app.builtin_viewer({"show_remote_cursor": False}, False), not tightvnc)
+                self.assertEqual(app.builtin_viewer({"show_remote_cursor": False, "independent_pointers": False}, False), not tightvnc)
 
 
 class Compression(unittest.TestCase):

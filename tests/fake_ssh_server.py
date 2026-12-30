@@ -354,7 +354,8 @@ class _Channel:
             self._send(MSG_CHANNEL_EXTENDED_DATA, _u32(1) + _string(text))
 
         try:
-            with self.inner.makefile("wb") as stdout:
+            mode = "rwb" if getattr(run_command, "duplex", False) else "wb"
+            with self.inner.makefile(mode) as stdout:
                 status = run_command(command, stdout, write_stderr)
             self._send(MSG_CHANNEL_REQUEST, _string("exit-status") + b"\0" + _u32(status))
         except OSError:

@@ -167,6 +167,7 @@ class Settings:
         "fit": True,            # shrinks displays larger than the monitor
         "auto_reconnect": False,
         "show_remote_cursor": False,
+        "independent_pointers": False,
         "skip_version": "",
         "names": {},            # "102" -> name chosen by the user
         "compression": {},      # "102" -> False where the user turned it off
@@ -272,7 +273,7 @@ TOOLS = (PLINK, VIEWER, RUSTDESK) if TIGHTVNC else (PLINK, RUSTDESK)
 
 def missing_tools(settings: Settings) -> list[Tool]:
     return [tool for tool in TOOLS if (tool is not RUSTDESK or SERVER.rustdesk_id)
-            and (tool is not VIEWER or not settings["show_remote_cursor"]) and not find_tool(tool, settings)]
+            and (tool is not VIEWER or not builtin_viewer(settings, False)) and not find_tool(tool, settings)]
 
 
 def find_tool(tool: Tool, settings: Settings) -> str:
@@ -1232,7 +1233,7 @@ class Screen:
 
 def builtin_viewer(settings: Settings, compressed: bool) -> bool:
     # The internal RFB client can ask the server to paint the shared pointer in its images.
-    return compressed or not TIGHTVNC or settings["show_remote_cursor"]
+    return compressed or not TIGHTVNC or settings["show_remote_cursor"] or settings["independent_pointers"]
 
 
 def viewer_command(viewer: str, disp: int, profile: Profile, view_only: bool,
@@ -1269,7 +1270,7 @@ def video_command(options: dict) -> list[str]:
 
 
 class RemoteCommand:
-    """A command running on the server through plink, for the compressed video."""
+    """A command running on the server through plink, for video or independent input."""
 
     # plink's own lines once the command has started: they say nothing about the command.
     CHATTER = re.compile(r"(Session|Server|Remote side) sent |Sent EOF|Main session channel closed|"
@@ -1277,21 +1278,28 @@ class RemoteCommand:
                          r"(Initiating|Received) (key|new)|Re-?key|(Network error: )?(Connection (reset|timed out)|"
                          r"Broken pipe|No route to host|Network is unreachable)", re.IGNORECASE)
 
-    def __init__(self, options: dict, script: str, user: str):
+    def __init__(self, options: dict, script: str, user: str, *, duplex=False):
+        if duplex and not options["host_key"]:
+            raise OSError("Unverified SSH host")
+        self._close_lock = threading.Lock()
         self._job = system.ChildJob()              # however this process ends, plink ends too
         self._output = PlinkOutput(0)
         login = user, Settings(Path(options["settings"])).password(user)
         self._password_file = write_password_file(options["plink"], login[1])
+        if duplex and not self._password_file:
+            raise OSError("Independent pointers require plink 0.77 or later")
         try:
             self._proc = subprocess.Popen(
                 [*ssh_command(options["plink"], options["host"], options["port"], options["host_key"],
-                              login, self._password_file, "-v"), script],
-                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              login, self._password_file, "-v", "-T"), script],
+                stdin=subprocess.PIPE if duplex else subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 **system.POPEN)
         except OSError:
             forget_password_file(self._password_file)
             raise
         self._job.add(self._proc)
+        self.stdin = self._proc.stdin
         self.stdout = self._proc.stdout
 
     def messages(self):
@@ -1314,10 +1322,11 @@ class RemoteCommand:
         return self._output.failure.message if self._output.failure else ""
 
     def close(self) -> None:
-        if self._proc.poll() is None:
-            self._proc.kill()
-            self._proc.wait()
-        forget_password_file(self._password_file)
+        with self._close_lock:
+            if self._proc.poll() is None:
+                self._proc.kill()
+                self._proc.wait()
+            forget_password_file(self._password_file)
 
 
 def run_video(options: dict) -> int:
@@ -1338,8 +1347,9 @@ def run_video(options: dict) -> int:
                          profile.quality, options["fullscreen"], options["view_only"],
                          options["user"], tuple(options["users"]), None if compressed else profile.levels,
                          compressed or options["fit"], show_remote_cursor=options.get("show_remote_cursor", False),
-                         icon=icon_parts(COLORS)),
-            options["vnc_port"], lambda script, user: RemoteCommand(options, script, user)).run()
+                         independent_pointers=options.get("independent_pointers", False), icon=icon_parts(COLORS)),
+            options["vnc_port"], lambda script, user: RemoteCommand(options, script, user),
+            lambda script, user: RemoteCommand(options, script, user, duplex=True)).run()
     except (VideoError, OSError) as exc:
         if not compressed:
             system.show_error(f"Display :{disp}", str(exc))
@@ -1685,7 +1695,7 @@ class TunnelManagerApp:
 
         options = ttk.Frame(outer)
         options.grid(row=4, column=0, sticky="ew", pady=(px(10), 0))
-        options.columnconfigure(3, weight=1)
+        options.columnconfigure(4, weight=1)
         self.view_only_var = tk.BooleanVar(value=self.settings["view_only"])
         self.fullscreen_var = tk.BooleanVar(value=self.settings["fullscreen"])
         self.fit_var = tk.BooleanVar(value=self.settings["fit"])
@@ -1698,9 +1708,14 @@ class TunnelManagerApp:
         self.cursor_var = tk.BooleanVar(value=self.settings["show_remote_cursor"])
         self.cursor_button = ttk.Checkbutton(options, text="Show remote cursor",
                                              variable=self.cursor_var, command=self._cursor_changed)
-        self.cursor_button.grid(row=0, column=3, sticky="w")
+        self.cursor_button.grid(row=0, column=3, sticky="w", padx=(0, px(14)))
+        self.independent_var = tk.BooleanVar(value=self.settings["independent_pointers"])
+        self.independent_button = ttk.Checkbutton(options, text="Independent pointers",
+                                                  variable=self.independent_var, command=self._independent_changed)
+        self.independent_button.grid(row=0, column=4, sticky="w")
+        self._cursor_state()
         self.log_button = ttk.Button(options, text="Show log", width=9, command=self.toggle_log)
-        self.log_button.grid(row=0, column=4, sticky="e", padx=(px(14), 0))
+        self.log_button.grid(row=0, column=5, sticky="e", padx=(px(14), 0))
 
         self.log_frame = ttk.Frame(outer)
         self.log_frame.columnconfigure(0, weight=1)
@@ -1807,6 +1822,31 @@ class TunnelManagerApp:
             return
         self._save("show_remote_cursor", on)
         self._reopen(d for d in DISPLAYS if self._screen(d))
+
+    def _cursor_state(self) -> None:
+        separate = self.settings["independent_pointers"]
+        self.cursor_var.set(not separate and self.settings["show_remote_cursor"])
+        self.cursor_button.state(["disabled" if separate else "!disabled"])
+
+    def _independent_changed(self) -> None:
+        on = self.independent_var.get()
+        displays = [d for d in DISPLAYS if self._screen(d)]
+        if on and video_libraries_missing():
+            self.independent_var.set(False)
+            messagebox.showerror(APP_NAME, "Independent pointers need the built-in viewer.\n\n"
+                                 f"{system.PIP} install av pygame-ce", parent=self.master)
+            return
+        if on and any(d not in self.sessions for d in displays):
+            self.independent_var.set(False)
+            self._need_own_tunnel()
+            return
+        self._save("independent_pointers", on)
+        self._cursor_state()
+        self._reopen(displays)
+
+    def _need_own_tunnel(self) -> None:
+        messagebox.showerror(APP_NAME, "Independent pointers need SSH. Close the external tunnel and open "
+                             "the display here, or turn off Independent pointers.", parent=self.master)
 
     def _speed_chosen(self) -> None:
         key = self.speed_var.get()
@@ -2385,6 +2425,9 @@ class TunnelManagerApp:
         if libraries and builtin_viewer(self.settings, False):
             messagebox.showerror(APP_NAME, "Showing the displays needs" + libraries, parent=self.master)
             return False
+        if self.settings["independent_pointers"] and disp in self.foreign:
+            self._need_own_tunnel()
+            return False
         if self.compressed(disp):
             problem = ""
             if libraries:
@@ -2432,9 +2475,13 @@ class TunnelManagerApp:
                     "disp": disp, "vnc_port": port_for(disp), "name": settings["names"].get(str(disp), ""),
                     "compressed": compressed, "profile": settings["profile"],
                     "show_remote_cursor": settings["show_remote_cursor"],
+                    "independent_pointers": settings["independent_pointers"],
                     "user": settings.login()[0], "users": settings.users(), "settings": str(settings.path),
                     "fullscreen": settings["fullscreen"], "view_only": settings["view_only"], "fit": settings["fit"]}
-                if compressed:              # it needs an SSH connection of its own
+                if compressed or settings["independent_pointers"]:
+                    if disp not in self.sessions:
+                        self._need_own_tunnel()
+                        return
                     host, port = self.sessions[disp].endpoint
                     options.update(plink=self.sessions[disp].plink, host=host, port=port,
                                    host_key=settings["host_keys"].get(host_id(), ""))
@@ -3005,6 +3052,8 @@ def main() -> None:
         # No GUI, network or credentials during the updater's preflight.
         try:
             import video_window
+            import pointer_session
+            compile(pointer_session.SERVER.read_bytes(), "mpx_server.py", "exec")
             if updater.FROZEN:
                 import av
                 import rfb_images

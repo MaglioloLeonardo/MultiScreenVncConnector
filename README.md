@@ -76,7 +76,7 @@ it on another PC, copy it there with the file of the server's data.
 | Python, PyAV, pygame-ce | Not needed: they are inside the exe |
 | plink (PuTTY) | Inside the exe; if the PC has a newer one, that one is used |
 | RustDesk | Inside the exe, nothing to install. **Required programs…** also says whether you are signed in |
-| TightVNC Viewer | Used without compression when **Show remote cursor** is off. The program offers to install it with winget: only the viewer, not the server. Windows asks for an administrator |
+| TightVNC Viewer | Used without compression when both pointer options are off. The program offers to install it with winget: only the viewer, not the server. Windows asks for an administrator |
 
 The first time, Windows may show "Windows protected your PC", because the exe has no digital signature:
 "More info", then "Run anyway".
@@ -166,6 +166,37 @@ H.265 and with ordinary VNC when the server draws the cursor into the image. Tur
 restores TightVNC for uncompressed screens on Windows. The server still has one shared pointer
 and you see its latest position regardless of which user moved it.
 
+## Using several mice on the same display
+
+Each participant turns on **Independent pointers** in the main window, then opens the
+same display. One click switches all open screens in place. The setting is off initially
+and is remembered. The built-in viewer handles both H.265 and ordinary VNC on Windows
+and Linux. Turning the option off restores the previous **Show remote cursor** setting.
+
+Your own pointer stays local. The other participants in this mode appear as colored arrows
+with their login and a short session ID, even when two people share a login. A ring shows
+a pressed button. **View only** shows those arrows without creating a mouse of its own.
+Ordinary VNC viewers continue to use the original shared mouse.
+
+Each interactive window gets a separate X11 master pointer. The users can move, click,
+drag and scroll at the same time. Keyboard input, application focus and the clipboard
+remain shared. Programs that keep only one active drag or grab input exclusively may
+limit what you can do simultaneously in that program.
+
+The remote Linux display must support XInput 2 with multiple master pointers and XTEST.
+It needs Python 3.8 or later and the X libraries (`python3 libx11-6 libxi6 libxtst6` on
+Debian or Ubuntu). The SSH account needs access to that X11 display. As with compression,
+the viewer may retry as the display owner if that account is already configured.
+Use a tunnel opened by the manager with a verified host key and plink 0.77 or newer.
+A native Wayland session or a VNC-only endpoint cannot provide these devices.
+
+The viewer runs a temporary command over SSH. It sends mouse events and reads the names,
+positions and pressed buttons of participating pointers on that display. The command
+opens no listening port. Closing a viewer removes its device. If the link goes silent,
+the command exits after 15 seconds without input or a heartbeat. A warning in the viewer
+means mouse control is suspended. Reopen the display to retry or turn off **Independent
+pointers** to use the shared mouse again.
+
 ## Other controls
 
 - **Open tunnel** opens only the tunnel.
@@ -233,7 +264,7 @@ On Linux: `~/.config/VncTunnelManager` (settings), `~/.local/share/VncTunnelMana
 ## Running the code
 
 On Windows, `Start VNC Tunnel Manager.cmd` runs the code with Python 3.9 or later and, if there is none, offers to
-install it for your user only. It needs the whole folder. Compression and the remote cursor also require PyAV and pygame-ce.
+install it for your user only. It needs the whole folder. Compression and both pointer options also require PyAV and pygame-ce.
 
 ```
 py -m pip install av pygame-ce
@@ -286,6 +317,13 @@ python -m unittest discover -s tests
 They use the real plink, TightVNC and RustDesk against pretend servers on `127.0.0.1`, and never contact
 your server. On Windows, close RustDesk before running them. The compression tests are skipped without PyAV
 and pygame-ce. On Linux there is also `python3 linux/test_system_linux.py`, which needs Xvfb and openbox.
+
+The optional simultaneous input tests generate real clicks and drags. Run them only on a
+disposable X server with Xvfb, xauth, xinput, xdotool and Python 3 with Tk installed.
+
+```
+VTM_TEST_MPX=1 PYTHONPATH=tests:. xvfb-run -a python3 -m unittest -v test_mpx
+```
 
 ## Licences
 
