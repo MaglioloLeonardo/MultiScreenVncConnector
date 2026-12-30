@@ -1,11 +1,35 @@
 # VNC Tunnel Manager
 
-Opens the SSH tunnels to the server and shows its displays `:101`–`:105`. For Windows and Linux.
+Opens the SSH tunnels to the server and shows its displays `:102`–`:105`. For Windows and Linux.
 
 The program is a single file for each system. Download it from the
 [latest release](https://github.com/MaglioloLeonardo/MultiScreenVncConnector/releases/latest):
 `VNC.Tunnel.Manager.exe` for Windows, `vnc-tunnel-manager` for Linux. Neither of them knows the server: the
 address and the passwords are in a separate file.
+
+## GitHub updates
+
+Click **Update…** to enter a GitHub token with **Contents** read access to this repository.
+You can replace it or forget it under **Required programs… → GitHub token…**. Windows protects it
+with the user's account. Linux uses the desktop keyring. If secure storage is unavailable, the
+token lasts for the current session only. The program can also read `GH_TOKEN` or `GITHUB_TOKEN`
+from its environment. Keep the token out of the source tree and the server's connection file.
+
+With a token configured, the program checks GitHub at every start. **Later** and closing the
+question keep the reminder for the next start. **Skip this version** suppresses just that version.
+**Update…** always checks again, including a skipped version. Installing restarts the program.
+If you have tunnels open, you can still cancel before they close.
+
+- When started with Python, the program reads `version.py` from `main` and downloads the ZIP of
+  that same commit. It replaces the runtime modules and bundled tools. Use a separate installation
+  for local development because an update replaces edits to those files.
+- The standalone program looks for the latest stable GitHub release. It checks the asset's length
+  and SHA-256 against the metadata supplied by GitHub. On Windows, PowerShell waits for the old
+  executable to close and replaces it.
+
+The program needs write access to its installation folder. It stages the download and checks
+that the new version starts before replacing any files. Settings, passwords, fingerprints,
+display names, `connection.json` and the Python environment stay in place.
 
 ## The file with the server's data
 
@@ -45,7 +69,7 @@ it on another PC, copy it there with the file of the server's data.
 | Python, PyAV, pygame-ce | Not needed: they are inside the exe |
 | plink (PuTTY) | Inside the exe; if the PC has a newer one, that one is used |
 | RustDesk | Inside the exe, nothing to install. **Required programs…** also says whether you are signed in |
-| TightVNC Viewer | Only used without compression. The program offers to install it with winget: only the viewer, not the server. Windows asks for an administrator |
+| TightVNC Viewer | Used without compression when **Show remote cursor** is off. The program offers to install it with winget: only the viewer, not the server. Windows asks for an administrator |
 
 The first time, Windows may show "Windows protected your PC", because the exe has no digital signature:
 "More info", then "Run anyway".
@@ -91,9 +115,9 @@ the right one and remembers it. On Windows it is encrypted: only your account on
 **Open screen** opens the display, and its tunnel too if it is closed. The **Compression** switch next to it
 says how. It is on until you turn it off, and each display remembers its own.
 
-- **On**: the server's graphics card compresses the display as H.264, smoother on moving images. Mouse,
-  keyboard and clipboard work as usual. The server needs `ffmpeg` (`sudo apt install ffmpeg`); without a
-  usable NVIDIA, AMD or Intel card, its processor does the work. The window's title says which one is in
+- With **Compression** on, the server sends H.265 (HEVC) video. Mouse, keyboard and clipboard work as
+  usual. The server needs FFmpeg with `hevc_nvenc` (NVIDIA), `hevc_vaapi` (Intel/AMD) or `libx265`
+  (CPU). The program tries them in that order. The window's title says which one is in
   use, with frames per second and Mbit/s. **Ctrl+Alt+Enter** switches full screen on and off. If the server
   cannot do it, the program says why and offers to open the display without compression.
 - **Off**: TightVNC on Windows, the program's own window on Linux, with sharp text and little work for the server.
@@ -112,6 +136,28 @@ open: they close and reopen in the same place.
 | Normal line | less compression, better image | up to 15 Mbit/s, quality 21 |
 | Fast line | least compression, best image | up to 30 Mbit/s, quality 19 |
 
+## Who is viewing a display
+
+**Viewing** lists the distinct SSH accounts with an established VNC connection to that display.
+One account can appear on several displays and several accounts can appear on one display.
+A tunnel on its own does not count. Two people using the same login appear under one name.
+
+Once you have chosen an account and confirmed the host key, a short SSH command checks all four
+displays at startup, every 60 seconds and after a screen opens or closes. It uses the active SSH
+route, including RustDesk, or tries the direct address if there is no open tunnel. This check
+never starts RustDesk. A refused login pauses checks until you reconnect or change credentials.
+
+The Linux server must allow SSH commands and expose the local IPv4 and IPv6 socket tables in
+`/proc/net` to the account. The command uses `awk` and `id` to identify the owners of the
+connections to localhost. A proxy or shared SSH account can hide the actual viewer's identity.
+**Nobody** means the check returned no matching connections. **Unavailable** means it failed.
+
+**Show remote cursor** shows the shared server pointer alongside your local pointer. On both
+Windows and Linux, it reopens the screens in place using the built-in viewer. This works with
+H.265 and with ordinary VNC when the server draws the cursor into the image. Turning it off
+restores TightVNC for uncompressed screens on Windows. The server still has one shared pointer
+and you see its latest position regardless of which user moved it.
+
 ## Other controls
 
 - **Open tunnel** opens only the tunnel.
@@ -120,8 +166,8 @@ open: they close and reopen in the same place.
 - **Fit to monitor** shrinks displays larger than your monitor. Without it, TightVNC keeps them at
   full size with scroll bars, and on Linux the picture moves with the mouse.
 - **Show log** holds plink's messages, useful when something goes wrong.
-- If the line drops, the program reconnects and reopens the screens that were open. The checkbox
-  "Reconnect by itself if the line drops" turns this off.
+- **Reconnect by itself if the line drops** is off for new users. Turn it on to restore the
+  tunnels and screens after a connection loss. Existing preferences are preserved.
 - Closing a tunnel, or the window, also closes its screens.
 
 On the **first connection** from a PC the program shows the server's fingerprint and asks you to confirm
@@ -155,7 +201,8 @@ browser. The program then reconnects by itself.
 ## Connection parameters
 
 Address, SSH port, user names, passwords and RustDesk's ID come from the server's data. The displays and their
-local ports, `6001`–`6005`, are at the top of `vnc_tunnel_manager.pyw`, the same as in the original program.
+local ports, `6002`–`6005`, are at the top of `vnc_tunnel_manager.pyw`. Display `:101` has been removed.
+The manager leaves any personal RustDesk forward on port `6001` alone.
 
 While RustDesk is in use, other programs of the same user can read its password: RustDesk only accepts it on its
 command line.
@@ -178,7 +225,7 @@ On Linux: `~/.config/VncTunnelManager` (settings), `~/.local/share/VncTunnelMana
 ## Running the code
 
 On Windows, `Start VNC Tunnel Manager.cmd` runs the code with Python 3.9 or later and, if there is none, offers to
-install it for your user only. It needs the whole folder. Compression also needs:
+install it for your user only. It needs the whole folder. Compression and the remote cursor also require PyAV and pygame-ce.
 
 ```
 py -m pip install av pygame-ce
@@ -195,14 +242,23 @@ python3 -m venv ~/vtm
 
 ## Building the programs
 
-They contain nothing private. The Windows exe, from this folder:
+For each new version, increase `VERSION` in `version.py` (three numbers, for example `2.1.1`).
+Push the version change together with the runtime files to `main`. Build both executables from
+that commit and publish a stable release tagged `v2.1.1` with `VNC.Tunnel.Manager.exe` and
+`vnc-tunnel-manager`. The tag and embedded version must agree. Keep the `--check-install` startup
+check compatible with older updaters.
+
+On Windows, run these commands from PowerShell in the project folder. Use a Python
+environment where the `python` command starts the interpreter with Tkinter.
 
 ```
-py -m pip install pyinstaller av pygame-ce
-py -m PyInstaller --onefile --windowed --noupx --noconfirm --name "VNC Tunnel Manager" --icon tools/icon.ico --add-data "tools;tools" --hidden-import video_window --distpath . vnc_tunnel_manager.pyw
+python -m pip install pyinstaller av pygame-ce
+.\windows\check.ps1
 ```
 
-The `build` folder and the `.spec` file left behind can be deleted.
+The script runs the Windows tests, builds `dist/VNC.Tunnel.Manager.exe` and checks that
+the packaged HEVC decoder, plink and RustDesk load or are present. It uses test credentials
+and a local SSH test server.
 
 The Linux program, on Ubuntu 22.04. What is built there also runs on newer systems, not the other way round:
 

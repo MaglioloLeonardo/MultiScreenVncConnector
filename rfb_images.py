@@ -26,9 +26,12 @@ UNPACKED = {bits: [bytes(byte >> shift & (1 << bits) - 1 for shift in range(8 - 
                    for byte in range(256)] for bits in (1, 2, 4)}
 
 
-def setup_messages(compression: int, jpeg: int) -> bytes:
+def setup_messages(compression: int, jpeg: int, show_remote_cursor: bool = False) -> bytes:
     """What to tell the server at the start. The levels go from 0 to 9: most compressed, best JPEG."""
     encodings = (TIGHT, ZRLE, COPY_RECT, RAW, CURSOR, DESKTOP_SIZE, LAST_RECT, compression - 256, jpeg - 32)
+    if show_remote_cursor:
+        # Without the cursor pseudo-encoding the server draws it in the framebuffer.
+        encodings = tuple(code for code in encodings if code != CURSOR)
     return PIXEL_FORMAT + struct.pack(f"!BxH{len(encodings)}i", 2, len(encodings), *encodings)
 
 

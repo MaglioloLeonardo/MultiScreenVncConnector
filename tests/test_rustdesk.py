@@ -150,6 +150,8 @@ class ThroughRustDesk(unittest.TestCase):
         self.patch(app, "RUSTDESK_DIR", rustdesk)
         if not WINDOWS:
             self.patch(app.system, "RUSTDESK_LOGS", Path(self.home) / ".local/share/logs/RustDesk")
+        self.patch(app.TunnelManagerApp, "_refresh_viewers", mock.Mock())
+        self.patch(app.TunnelManagerApp, "check_updates", mock.Mock())
         self.patch(app, "video_command", video_command)
         self.patch(app.SERVER, "rustdesk_id", f"127.0.0.1:{self.peer.port}")
         self.patch(app.SERVER, "ssh_port", free_port())            # nobody answers here
@@ -195,7 +197,7 @@ class ThroughRustDesk(unittest.TestCase):
         self.fail(f"it did not happen: {self.window.status}\n" + "\n".join(self.window.log_lines)
                   + f"\n{self.peer.events}")
 
-    def state(self, disp=101):
+    def state(self, disp=102):
         return self.window.status[disp].state
 
     def visible_windows(self):
@@ -209,12 +211,12 @@ class ThroughRustDesk(unittest.TestCase):
         return app.read_forwards(self.rustdesk._peer_file().read_text(encoding="utf-8"))[0]
 
     def test_one_click_opens_the_screen_without_showing_rustdesk(self):
-        self.window.rows[101].screen.invoke()
+        self.window.rows[102].screen.invoke()
         self.until(lambda: self.vnc.clients and self.vnc.clients[0].state == "ready")
         self.assertEqual(self.server.count("auth-ok"), 1)
         first = self.rustdesk.proc
-        self.window.open_tunnel(102)                    # the second display uses the same RustDesk
-        self.until(lambda: self.state(102) == app.OPEN)
+        self.window.open_tunnel(103)                    # the second display uses the same RustDesk
+        self.until(lambda: self.state(103) == app.OPEN)
         self.assertIs(self.rustdesk.proc, first)
         self.until(lambda: not self.visible_windows())
         self.assertIn("through RustDesk", self.window.address.cget("text"))
@@ -231,36 +233,37 @@ class ThroughRustDesk(unittest.TestCase):
     def test_direct_connection_does_not_start_rustdesk(self):
         app.SERVER.ssh_port = self.server.port
         self.settings["host_keys"] = {app.host_id(): self.server.fingerprint}
-        self.window.open_tunnel(101)
+        self.window.open_tunnel(102)
         self.until(lambda: self.state() == app.OPEN)
         self.assertIsNone(self.rustdesk.proc)
         self.assertEqual(self.peer.events, [])
 
     def test_finds_ssh_on_port_22(self):
         self.peer.targets = {("127.0.0.1", 22): ("127.0.0.1", self.server.port)}
-        self.window.open_tunnel(101)
+        self.window.open_tunnel(102)
         self.until(lambda: self.state() == app.OPEN)
         self.assertEqual(self.window.route._best, 1)
 
     def test_ssh_off_on_the_server(self):
         self.peer.targets = {}
-        self.window.open_tunnel(101)
+        self.window.open_tunnel(102)
         self.until(lambda: self.state() == app.FAILED)
-        self.assertEqual(self.window.status[101].code, "rd_refused")
+        self.assertEqual(self.window.status[102].code, "rd_refused")
         self.assertIsNone(self.rustdesk.proc)
 
     def test_wrong_password_shows_rustdesk_and_tries_once(self):
         self.peer.password = "another one"
         self.patch(app.Route, "SHOW_AFTER", 2)
         self.patch(app.Route, "LOGIN_TIMEOUT", 5)
-        self.window.open_tunnel(101)
-        self.until(lambda: "waiting" in self.window.status[101].detail)
+        self.window.open_tunnel(102)
+        self.until(lambda: "waiting" in self.window.status[102].detail)
         self.assertTrue(self.visible_windows())
         self.until(lambda: self.state() == app.FAILED)
-        self.assertEqual(self.window.status[101].code, "rd_waiting")
+        self.assertEqual(self.window.status[102].code, "rd_waiting")
         self.assertEqual(self.peer.count("login"), 1)   # too many attempts would lock us out
 
     def test_tries_again_when_the_first_connection_is_lost(self):
+        self.settings["auto_reconnect"] = True
         self.patch(app, "RETRY_DELAYS", (0.3,))
         real, lost = app.Route.address, []
 
@@ -274,28 +277,29 @@ class ThroughRustDesk(unittest.TestCase):
         self.addCleanup(self.closing.close)
         threading.Thread(target=lambda: self.closing.accept()[0].close(), daemon=True).start()
         self.patch(app.Route, "address", address)
-        self.window.open_tunnel(101)
+        self.window.open_tunnel(102)
         self.until(lambda: self.state() == app.OPEN)
         self.assertEqual(lost, [1])
 
     def test_comes_back_after_a_drop(self):
+        self.settings["auto_reconnect"] = True
         self.patch(app, "RETRY_DELAYS", (0.3,))
-        self.window.rows[101].screen.invoke()
+        self.window.rows[102].screen.invoke()
         self.until(lambda: self.vnc.clients and self.vnc.clients[0].state == "ready")
         self.peer.drop_all()
         self.until(lambda: self.state() == app.WAITING)
-        self.until(lambda: self.state() == app.OPEN and self.window._screen(101))
+        self.until(lambda: self.state() == app.OPEN and self.window._screen(102))
 
     def test_user_tunnels_are_set_aside_and_put_back(self):
-        mine = [(2222, "10.0.0.7", 22), (self.ports[101], "localhost", 6001)]
+        mine = [(2222, "10.0.0.7", 22), (self.ports[102], "localhost", 6002)]
         path = self.rustdesk._peer_file()
         path.parent.mkdir(parents=True)
         path.write_text(app.write_forwards("", mine), encoding="utf-8")
-        self.window.open_tunnel(101)
+        self.window.open_tunnel(102)
         self.until(lambda: self.state() == app.OPEN)
         self.assertIn(mine[0], self.forwards())
         self.assertNotIn(mine[1], self.forwards())
-        self.window.close_tunnel(101)
+        self.window.close_tunnel(102)
         self.until(lambda: self.rustdesk.proc is None)
         self.assertEqual(set(mine), {f for f in self.forwards() if f[0] not in app.RustDesk.PORTS})
 
@@ -310,7 +314,7 @@ class ThroughRustDesk(unittest.TestCase):
             return real(route, *args)
         self.patch(app.Route, "_through", through)
         self.patch(app.messagebox, "askokcancel", lambda *a, **k: True)
-        self.window.open_tunnel(101)
+        self.window.open_tunnel(102)
         title = f"RustDesk ({app.APP_NAME})" if WINDOWS else "RustDesk"
         self.until(lambda: self.window.route.signing_in and self.login() and title in self.visible_windows())
         self.until(lambda: not any("Port Forward" in t for t in self.visible_windows()))
@@ -350,7 +354,7 @@ class ThroughRustDesk(unittest.TestCase):
         self.patch(app.messagebox, "askokcancel", mock.Mock(return_value=True))
         local = self.config / "RustDesk_local.toml"
         local.write_text("[options]\nenable-check-update = 'N'\n\n[ui_flutter]\npeer-tab-index = '1'\nother = 'x'\n")
-        self.window.open_tunnel(101)
+        self.window.open_tunnel(102)
         self.until(lambda: self.window.route.signing_in and self.rustdesk.visible(app.RustDesk.MAIN_WINDOW))
         self.assertIn("peer-tab-index = '3'", local.read_text(encoding="utf-8"))
         self.assertIn("Login button", app.messagebox.askokcancel.call_args.args[1])
@@ -371,9 +375,9 @@ class ThroughRustDesk(unittest.TestCase):
         self.refuse_like_the_public_server()
         self.patch(app.RustDesk, "token", lambda _self: "new" if self.window.route.signing_in or
                    self.window.route._signed_in else "")
-        self.window.open_tunnel(101)
-        self.until(lambda: self.state() == app.FAILED and self.window.status[101].code == "rd_refused")
-        self.assertIn("still refuses", self.window.status[101].detail)
+        self.window.open_tunnel(102)
+        self.until(lambda: self.state() == app.FAILED and self.window.status[102].code == "rd_refused")
+        self.assertIn("still refuses", self.window.status[102].detail)
         self.assertEqual(app.messagebox.askokcancel.call_count, 1)
         self.until(lambda: self.rustdesk.proc is None)
 
@@ -381,9 +385,9 @@ class ThroughRustDesk(unittest.TestCase):
     def test_the_users_own_rustdesk_is_not_signed_in(self):
         self.refuse_like_the_public_server()
         self.patch(app.RustDesk, "ours", lambda _self: False)
-        self.window.open_tunnel(101)
+        self.window.open_tunnel(102)
         self.until(lambda: self.state() == app.FAILED)
-        self.assertIn("The RustDesk you have open is not signed in", self.window.status[101].detail)
+        self.assertIn("The RustDesk you have open is not signed in", self.window.status[102].detail)
         app.messagebox.askokcancel.assert_not_called()
 
     def test_open_all_goes_on_after_the_sign_in(self):
@@ -399,13 +403,13 @@ class ThroughRustDesk(unittest.TestCase):
     def test_display_cancelled_during_the_sign_in_stays_closed(self):
         done = []
         self.refuse_login_until(lambda: done)
-        self.window.open_tunnel(101)
+        self.window.open_tunnel(102)
         self.until(lambda: self.window.route.signing_in)
-        self.window.close_tunnel(101)
+        self.window.close_tunnel(102)
         done.append(1)
         self.patch(app.RustDesk, "token", lambda _self: "new")
         self.until(lambda: not self.window.login_open)
-        self.assertEqual(self.state(101), app.CLOSED)
+        self.assertEqual(self.state(102), app.CLOSED)
 
     def test_start_page_is_left_alone_if_the_file_cannot_be_read(self):
         local = self.config / "RustDesk_local.toml"
@@ -429,61 +433,61 @@ class ThroughRustDesk(unittest.TestCase):
     def test_other_displays_wait_while_the_user_signs_in(self):
         done = []
         self.refuse_login_until(lambda: done)
-        self.window.rows[101].screen.invoke()
+        self.window.rows[102].screen.invoke()
         self.until(lambda: self.window.route.signing_in and self.rustdesk.visible(app.RustDesk.MAIN_WINDOW))
         signing_in = self.login()
-        self.window.open_tunnel(102)
-        self.until(lambda: "signing in" in self.window.status[102].detail)
+        self.window.open_tunnel(103)
+        self.until(lambda: "signing in" in self.window.status[103].detail)
         self.assertEqual(self.window.rustdesk_button.cget("text"), "Show RustDesk")
         self.window._rescan()
         self.assertIs(self.login(), signing_in)
         self.assertIsNone(signing_in.poll())
         done.append(1)
         self.patch(app.RustDesk, "token", lambda _self: "new")
-        self.until(lambda: self.state(101) == self.state(102) == app.OPEN)
+        self.until(lambda: self.state(102) == self.state(103) == app.OPEN)
         self.assertEqual(app.messagebox.askokcancel.call_count, 1)
-        self.until(lambda: self.window._screen(101))
+        self.until(lambda: self.window._screen(102))
 
     def test_closing_the_login_window_ends_the_sign_in(self):
         self.refuse_login_until(lambda: False)
-        self.window.rows[101].screen.invoke()
+        self.window.rows[102].screen.invoke()
         self.until(lambda: self.window.route.signing_in and self.rustdesk.visible(app.RustDesk.MAIN_WINDOW))
         time.sleep(1)                                   # RustDesk is still arranging its windows
         for hwnd in self.rustdesk._windows(app.RustDesk.MAIN_WINDOW):
             close(hwnd)
         self.until(lambda: not self.window.login_open, timeout=8)
         self.assertEqual((self.state(), self.window.open_next), (app.FAILED, {}))
-        self.assertIn("closed before the sign-in was finished", self.window.status[101].detail)
+        self.assertIn("closed before the sign-in was finished", self.window.status[102].detail)
         self.assertIsNone(self.rustdesk.proc)
 
     def test_cancelling_one_display_leaves_the_others_open(self):
-        self.window.open_tunnel(101)
-        self.until(lambda: self.state(101) == app.OPEN)
+        self.window.open_tunnel(102)
+        self.until(lambda: self.state(102) == app.OPEN)
         first, answer = self.rustdesk.proc, app.ssh_answer
         self.patch(app, "ssh_answer", lambda h, p, s, keep: answer(h, self.mute.getsockname()[1], s, keep))
         self.mute = socket.create_server(("127.0.0.1", 0))      # connects but never says anything
         self.addCleanup(self.mute.close)
-        self.window.open_tunnel(102)
-        self.until(lambda: "through RustDesk" in self.window.status[102].detail)
-        self.window.close_tunnel(102)
-        self.until(lambda: not self.window.sessions[102].alive())
+        self.window.open_tunnel(103)
+        self.until(lambda: "through RustDesk" in self.window.status[103].detail)
+        self.window.close_tunnel(103)
+        self.until(lambda: not self.window.sessions[103].alive())
         self.assertIs(self.rustdesk.proc, first)
-        self.assertEqual((first.poll(), self.state(101)), (None, app.OPEN))
+        self.assertEqual((first.poll(), self.state(102)), (None, app.OPEN))
 
     def test_error_on_one_display_leaves_the_others_open(self):
-        self.window.open_tunnel(101)
-        self.until(lambda: self.state(101) == app.OPEN)
-        first = self.rustdesk.proc
-        with mock.patch.object(app, "ssh_answer", return_value="closed"):
-            self.window.open_tunnel(102)
-            self.until(lambda: self.state(102) == app.FAILED)
-        self.assertEqual(self.window.status[102].code, "rd_refused")
-        self.assertEqual((first.poll(), self.state(101)), (None, app.OPEN))
         self.window.open_tunnel(102)
         self.until(lambda: self.state(102) == app.OPEN)
+        first = self.rustdesk.proc
+        with mock.patch.object(app, "ssh_answer", return_value="closed"):
+            self.window.open_tunnel(103)
+            self.until(lambda: self.state(103) == app.FAILED)
+        self.assertEqual(self.window.status[103].code, "rd_refused")
+        self.assertEqual((first.poll(), self.state(102)), (None, app.OPEN))
+        self.window.open_tunnel(103)
+        self.until(lambda: self.state(103) == app.OPEN)
 
     def test_button_shows_and_hides_the_rustdesk_window(self):
-        self.window.open_tunnel(101)
+        self.window.open_tunnel(102)
         self.until(lambda: self.state() == app.OPEN and not self.visible_windows())
         button = self.window.rustdesk_button
         button.invoke()
@@ -503,18 +507,19 @@ class ThroughRustDesk(unittest.TestCase):
             kept.append(self.rustdesk.proc)
             return True
         self.patch(app.messagebox, "askyesno", ask)
-        self.window.open_tunnel(101)
+        self.window.open_tunnel(102)
         self.until(lambda: self.state() == app.OPEN)
         self.assertIsNotNone(kept[0])
         self.assertIs(self.rustdesk.proc, kept[0])
 
     def test_reconnects_when_ssh_comes_back_later_than_rustdesk(self):
+        self.settings["auto_reconnect"] = True
         self.patch(app, "RETRY_DELAYS", (0.3,))
-        self.window.open_tunnel(101)
+        self.window.open_tunnel(102)
         self.until(lambda: self.state() == app.OPEN)
         targets, self.peer.targets = self.peer.targets, {}
         self.server.drop_all("fin")
-        self.until(lambda: self.window.status[101].detail.startswith("RustDesk cannot reach"))
+        self.until(lambda: self.window.status[102].detail.startswith("RustDesk cannot reach"))
         self.assertEqual(self.state(), app.WAITING)
         self.peer.targets = targets
         self.until(lambda: self.state() == app.OPEN)
@@ -523,19 +528,19 @@ class ThroughRustDesk(unittest.TestCase):
         relay = FakeSSHServer(forward_map=self.server.forward_map).start()
         self.addCleanup(relay.stop)
         self.patch(app, "RUSTDESK_MANUAL_PORT", relay.port)
-        self.window.open_tunnel(101)                    # held by Python: not RustDesk's tunnel
+        self.window.open_tunnel(102)                    # held by Python: not RustDesk's tunnel
         self.until(lambda: self.state() == app.OPEN)
         self.assertEqual(relay.count("connected"), 0)
-        self.window.close_tunnel(101)
+        self.window.close_tunnel(102)
         self.until(lambda: self.rustdesk.proc is None)
         self.patch(app.system, "process_path", lambda pid: os.path.join("x", app.RUSTDESK.exe))
-        self.window.open_tunnel(102)
-        self.until(lambda: self.state(102) == app.OPEN)
-        self.assertEqual(self.window.sessions[102].endpoint, ("127.0.0.1", relay.port))
+        self.window.open_tunnel(103)
+        self.until(lambda: self.state(103) == app.OPEN)
+        self.assertEqual(self.window.sessions[103].endpoint, ("127.0.0.1", relay.port))
         self.assertIsNone(self.rustdesk.proc)
 
     def test_tunnels_set_aside_survive_a_crash(self):
-        mine = (self.ports[101], "localhost", 6001)
+        mine = (self.ports[102], "localhost", 6002)
         path = self.rustdesk._peer_file()
         path.parent.mkdir(parents=True)
         path.write_text(app.write_forwards("", [mine]), encoding="utf-8")
@@ -568,7 +573,7 @@ class ThroughRustDesk(unittest.TestCase):
     def test_cancelled_login_leaves_nothing_running(self):
         self.patch(app.Route, "_through", mock.Mock(side_effect=app.RouteError("rd_login", "sign in")))
         self.patch(app.messagebox, "askokcancel", lambda *a, **k: False)
-        self.window.rows[101].screen.invoke()
+        self.window.rows[102].screen.invoke()
         self.until(lambda: self.state() == app.FAILED and not self.window.login_waiting)
         self.until(lambda: self.rustdesk.proc is None)
         self.assertEqual(self.window.open_next, {})

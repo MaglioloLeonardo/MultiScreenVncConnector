@@ -129,8 +129,8 @@ class FirstStart(WindowTest):
         self.assertIn("Remembered", setup.server_state.cget("text"))
         setup.close()
         self.file.unlink()                                  # it is no longer needed
-        self.window.rows[101].tunnel.invoke()
-        self.until(lambda: self.window.status[101].state == app.OPEN)
+        self.window.rows[102].tunnel.invoke()
+        self.until(lambda: self.window.status[102].state == app.OPEN)
         self.assertNotIn("not-a-secret", "\n".join(self.window.log_lines))
 
         with mock.patch.object(app.messagebox, "askokcancel", return_value=True):

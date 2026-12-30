@@ -35,7 +35,9 @@ class Window(unittest.TestCase):
         self.ports = {d: free_port() for d in app.DISPLAYS}
         self.server = FakeSSHServer(forward_map={p: self.vnc.port for p in self.ports.values()}).start()
         self.addCleanup(self.server.stop)
-        for patch in (mock.patch.multiple(app, port_for=self.ports.get, video_command=video_command),
+        for patch in (mock.patch.object(app.TunnelManagerApp, "_refresh_viewers"),
+                      mock.patch.object(app.TunnelManagerApp, "check_updates"),
+                      mock.patch.multiple(app, port_for=self.ports.get, video_command=video_command),
                       mock.patch.object(app.SERVER, "ssh_port", self.server.port),
                       mock.patch.dict(os.environ, {"USERPROFILE": self.home})):
             patch.start()
@@ -75,37 +77,38 @@ class Window(unittest.TestCase):
         return [s.state for s in self.window.status.values()]
 
     def test_one_click_opens_tunnel_and_screen(self):
-        self.window.rows[101].screen.invoke()
+        self.window.rows[102].screen.invoke()
         self.until(lambda: self.vnc.clients and self.vnc.clients[0].state == "ready")
-        first = self.window._screen(101)
+        first = self.window._screen(102)
         self.assertIsNotNone(first)
-        self.window.rows[101].screen.invoke()         # already open: it comes to the front, no other opens
-        self.until(lambda: self.window.screens[101] is first)
+        self.window.rows[102].screen.invoke()         # already open: it comes to the front, no other opens
+        self.until(lambda: self.window.screens[102] is first)
 
     def test_impatient_double_click_opens_one_screen(self):
-        self.window.rows[101].tunnel.invoke()
+        self.window.rows[102].tunnel.invoke()
         self.until(lambda: self.states()[0] == app.OPEN)
-        self.window.rows[101].screen.invoke()
-        first = self.window.screens[101]
-        self.window.rows[101].screen.invoke()
-        self.assertIs(self.window.screens[101], first)
+        self.window.rows[102].screen.invoke()
+        first = self.window.screens[102]
+        self.window.rows[102].screen.invoke()
+        self.assertIs(self.window.screens[102], first)
 
     def test_screen_comes_back_after_a_drop(self):
-        self.window.rows[101].screen.invoke()
+        self.settings["auto_reconnect"] = True
+        self.window.rows[102].screen.invoke()
         self.until(lambda: self.vnc.clients and self.vnc.clients[0].state == "ready")
-        first = self.window.screens[101].proc
+        first = self.window.screens[102].proc
         self.server.drop_all("fin")
         self.until(lambda: self.states()[0] == app.WAITING)
-        self.assertNotIn("Screen open", self.window.describe(101)[1])
+        self.assertNotIn("Screen open", self.window.describe(102)[1])
         self.until(lambda: len(self.vnc.clients) > 1 and self.vnc.clients[1].state == "ready")
         self.assertIsNotNone(first.wait(2))
-        self.assertIsNotNone(self.window._screen(101))
+        self.assertIsNotNone(self.window._screen(102))
 
     def test_new_speed_applies_to_open_screens_in_the_same_place(self):
         self.settings["profile"] = "slow"
-        self.window.rows[101].screen.invoke()
+        self.window.rows[102].screen.invoke()
         self.until(lambda: self.vnc.clients and self.vnc.clients[0].state == "ready")
-        first = self.window.screens[101].proc
+        first = self.window.screens[102].proc
         self.until(lambda: app.system.window_place(first.pid))
         kind, place = app.system.window_place(first.pid)
         place = moved(place, 83)
@@ -114,7 +117,7 @@ class Window(unittest.TestCase):
             self.window.speed_buttons[key].invoke()
         self.until(lambda: len(self.vnc.clients) > 1 and self.vnc.clients[1].state == "ready")
         self.assertIsNotNone(first.wait(2))
-        screen = self.window.screens[101]
+        screen = self.window.screens[102]
         if WINDOWS:
             self.assertIn("-encoding=tight", screen.proc.args)
             self.assertIn("-compressionlevel=6", screen.proc.args)
@@ -133,27 +136,28 @@ class Window(unittest.TestCase):
         self.assertEqual((self.window.speed_var.get(), self.settings["profile"]), ("slow", "slow"))
 
     def test_closing_the_tunnel_closes_its_screen(self):
-        self.window.rows[101].screen.invoke()
+        self.window.rows[102].screen.invoke()
         self.until(lambda: self.vnc.clients and self.vnc.clients[0].state == "ready")
-        proc = self.window.screens[101].proc
-        self.window.rows[101].tunnel.invoke()
+        proc = self.window.screens[102].proc
+        self.window.rows[102].tunnel.invoke()
         self.assertIsNotNone(proc.wait(2))
 
     def test_button_says_close_tunnel_while_connecting_too(self):
         for state in (app.CONNECTING, app.OPEN, app.WAITING):
-            self.window.status[101] = app.Status(state)
-            self.assertEqual(self.window.describe(101)[2], "Close tunnel")
-        self.window.status[101] = app.Status(app.CLOSED)
+            self.window.status[102] = app.Status(state)
+            self.assertEqual(self.window.describe(102)[2], "Close tunnel")
+        self.window.status[102] = app.Status(app.CLOSED)
 
     def test_unticking_reconnect_stops_the_countdown(self):
-        self.window.rows[101].tunnel.invoke()
+        self.settings["auto_reconnect"] = True
+        self.window.rows[102].tunnel.invoke()
         self.until(lambda: self.states()[0] == app.OPEN)
         self.server.drop_all("fin")
         self.until(lambda: self.states()[0] == app.WAITING)
         self.window.auto_var.set(False)
         self.window._auto_reconnect_changed()
         self.assertEqual(self.states()[0], app.FAILED)
-        self.until(lambda: not self.window.sessions[101].alive())
+        self.until(lambda: not self.window.sessions[102].alive())
         self.assertEqual(self.server.count("auth-ok"), 1)
 
     def test_log_opens_in_a_resized_window(self):
@@ -181,7 +185,7 @@ class Window(unittest.TestCase):
         for _ in range(5):
             root.update()
             time.sleep(0.05)
-        for widget in (self.window.rows[101].more, self.window.log_button):
+        for widget in (self.window.rows[102].more, self.window.log_button):
             self.assertLessEqual(widget.winfo_rootx() + widget.winfo_width(),
                                  root.winfo_rootx() + root.winfo_width())
             self.assertLessEqual(widget.winfo_rooty() + widget.winfo_height(),
@@ -197,9 +201,9 @@ class Window(unittest.TestCase):
 
     def test_start_all_and_stop_all(self):
         self.window.start_all_button.invoke()
-        self.until(lambda: self.states() == [app.OPEN] * 5)
+        self.until(lambda: self.states() == [app.OPEN] * len(app.DISPLAYS))
         self.window.stop_all_button.invoke()
-        self.assertEqual(self.states(), [app.CLOSED] * 5)
+        self.assertEqual(self.states(), [app.CLOSED] * len(app.DISPLAYS))
         self.until(lambda: not any(s.alive() for s in self.window.sessions.values()))
         self.assertFalse(set(self.ports.values()) & set(app.system.listening_ports()))
 
@@ -210,7 +214,7 @@ class Window(unittest.TestCase):
             self.until(lambda: app.FAILED in self.states())
             self.until(lambda: not self.window.start_queue)
         self.assertEqual(ask.call_count, 1)
-        self.assertEqual(self.states(), [app.FAILED] + [app.CLOSED] * 4)
+        self.assertEqual(self.states(), [app.FAILED] + [app.CLOSED] * (len(app.DISPLAYS) - 1))
         self.assertEqual(self.server.count("auth-ok"), 0)
 
     def restart(self):
@@ -256,12 +260,12 @@ class Window(unittest.TestCase):
     def test_first_connection_asks_for_the_user_name(self):
         self.settings["user"] = ""
         asked = self.answer(None)                   # giving up connects nothing
-        self.window.rows[101].screen.invoke()
+        self.window.rows[102].screen.invoke()
         self.assertEqual((self.states()[0], self.window.open_next, asked), (app.CLOSED, {}, ["tester"]))
         self.server.user = "dalton"
         self.answer("dalton")
         self.window.start_all_button.invoke()
-        self.until(lambda: self.states() == [app.OPEN] * 5)
+        self.until(lambda: self.states() == [app.OPEN] * len(app.DISPLAYS))
         self.assertEqual(self.window.user_button.cget("text"), "dalton")
         self.restart()
         self.assertEqual((self.settings.user(), self.window.user_button.cget("text")), ("dalton", "dalton"))
@@ -279,16 +283,16 @@ class Window(unittest.TestCase):
         self.assertEqual((self.settings.user(), self.settings.users()), ("tester", ["tester", "dalton"]))
 
     def test_changing_user_reconnects_and_brings_the_screens_back(self):
-        self.window.rows[101].screen.invoke()
-        self.window.open_tunnel(102)
+        self.window.rows[102].screen.invoke()
+        self.window.open_tunnel(103)
         self.until(lambda: self.vnc.clients and self.vnc.clients[0].state == "ready"
                    and self.states()[1] == app.OPEN)
         self.server.user = "dalton"
         self.window.use_user("dalton")
         self.until(lambda: self.states()[:2] == [app.OPEN] * 2 and len(self.vnc.clients) > 1
                    and self.vnc.clients[1].state == "ready", timeout=20)
-        self.assertEqual(self.states()[2:], [app.CLOSED] * 3)
-        self.assertIsNotNone(self.window._screen(101))
+        self.assertEqual(self.states()[2:], [app.CLOSED] * (len(app.DISPLAYS) - 2))
+        self.assertIsNotNone(self.window._screen(102))
         self.assertEqual(self.server.count("auth-ok"), 4)
 
     def test_user_with_another_password_is_asked_for_it_once(self):
@@ -296,12 +300,12 @@ class Window(unittest.TestCase):
         self.window.use_user("dalton")
         with mock.patch.object(app.simpledialog, "askstring", return_value="of dalton") as ask:
             self.window.start_all_button.invoke()
-            self.until(lambda: self.states() == [app.OPEN] * 5)
+            self.until(lambda: self.states() == [app.OPEN] * len(app.DISPLAYS))
         self.assertEqual(ask.call_count, 1)
         self.assertNotIn("of dalton", "\n".join(self.window.log_lines))        # the file: see test_tunnel.py
         self.window.stop_all_button.invoke()
         self.restart()
-        self.window.open_tunnel(103)
+        self.window.open_tunnel(104)
         self.until(lambda: self.states()[2] == app.OPEN)
 
     def test_choices_and_window_come_back_after_a_restart(self):
@@ -340,7 +344,7 @@ class Window(unittest.TestCase):
         self.settings["host_keys"] = {}
         with mock.patch.object(app.messagebox, "askyesno", return_value=True) as ask:
             self.window.start_all_button.invoke()
-            self.until(lambda: self.states() == [app.OPEN] * 5)
+            self.until(lambda: self.states() == [app.OPEN] * len(app.DISPLAYS))
         self.assertEqual(ask.call_count, 1)
         self.assertIn(self.server.fingerprint, ask.call_args.args[1])
         self.assertEqual(app.Settings(self.settings.path)["host_keys"],
@@ -349,21 +353,21 @@ class Window(unittest.TestCase):
     def test_refusing_the_fingerprint_connects_nothing(self):
         self.settings["host_keys"] = {}
         with mock.patch.object(app.messagebox, "askyesno", return_value=False):
-            self.window.rows[101].screen.invoke()
+            self.window.rows[102].screen.invoke()
             self.until(lambda: self.states()[0] == app.FAILED and not self.window.open_next)
         self.assertEqual(self.server.count("auth-ok"), 0)
         self.assertEqual(self.settings["host_keys"], {})
 
     def test_tunnel_opened_elsewhere_can_be_used_and_closed(self):
-        other = app.Session(102, PLINK, lambda: self.server.fingerprint, lambda: False,
+        other = app.Session(103, PLINK, lambda: self.server.fingerprint, lambda: False,
                             lambda *_: None, app.system.ChildJob())
         other.start()
         self.addCleanup(other.stop)
-        self.until(lambda: self.window.scan_ports() or 102 in self.window.foreign)
-        self.assertIn("already open", self.window.describe(102)[1])
+        self.until(lambda: self.window.scan_ports() or 103 in self.window.foreign)
+        self.assertIn("already open", self.window.describe(103)[1])
         with mock.patch.object(app.messagebox, "askokcancel", return_value=True):
-            self.window.rows[102].tunnel.invoke()
-        self.until(lambda: self.window.scan_ports() or 102 not in self.window.foreign)
+            self.window.rows[103].tunnel.invoke()
+        self.until(lambda: self.window.scan_ports() or 103 not in self.window.foreign)
 
     @unittest.skipIf(WINDOWS, "only for Linux")
     def test_setup_says_how_to_install_by_hand(self):

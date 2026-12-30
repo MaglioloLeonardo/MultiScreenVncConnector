@@ -1,6 +1,6 @@
 """The window of a remote display.
 
-With compression the whole display is one H.264 stream, made by the server's graphics card, which
+With compression the whole display is one H.265 stream, made by the server's graphics card, which
 travels in an SSH session of its own. Without it, the images come from the VNC server: see
 rfb_images.py. Either way mouse, keyboard and clipboard go to the VNC server, through the tunnel that
 is already open.
@@ -45,6 +45,7 @@ class VideoOptions:
     images: tuple[int, int] | None = None   # without compression: levels of zlib and JPEG, from 0 to 9
     fit: bool = True    # False = the display at its full size, even when it is larger than the window
     icon: tuple = ()    # of the window, 32 by 32: colours and corners of its rectangles
+    show_remote_cursor: bool = False
 
 
 # ───────────────────────── Command run on the server ─────────────────────────
@@ -105,15 +106,14 @@ def video_script(options: VideoOptions, remote_port: int, width: int, height: in
     limit = f"-maxrate {options.mbit}M -bufsize {max(1, options.mbit * 1000 // 4)}k"
     gop = FPS * KEY_SECONDS or 1
     ff = "ffmpeg -nostdin -hide_banner -loglevel error"
-    source = (f"-fflags nobuffer -f x11grab -draw_mouse 0 "
+    source = (f"-fflags nobuffer -f x11grab -draw_mouse {int(options.show_remote_cursor)} "
               f"-framerate {FPS} -video_size {width}x{height} -i $D")
     sample = "-f lavfi -i color=s=640x360:r=30 -frames:v 3"
-    target = (f"-an -g {gop} -bf 0 -flvflags no_duration_filesize "
-              "-flush_packets 1 -f flv pipe:1")
-    nvenc = (f"-c:v h264_nvenc -preset p4 -tune ull -rc vbr "
+    target = f"-an -g {gop} -bf 0 -flush_packets 1 -f hevc pipe:1"
+    nvenc = (f"-c:v hevc_nvenc -preset p4 -tune ull -rc vbr "
              f"-cq {options.quality} -b:v 0 {limit} -delay 0 -zerolatency 1")
-    vaapi = f"-vf format=nv12,hwupload -c:v h264_vaapi -b:v {options.mbit}M {limit}"
-    cpu = (f"-pix_fmt yuv420p -c:v libx264 -preset veryfast "
+    vaapi = f"-vf format=nv12,hwupload -c:v hevc_vaapi -b:v {options.mbit}M {limit}"
+    cpu = (f"-pix_fmt yuv420p -c:v libx265 -preset ultrafast -x265-params log-level=error "
            f"-tune zerolatency -crf {options.quality} {limit}")
     return (
         "command -v ffmpeg >/dev/null || { echo VTM:noffmpeg >&2; exit 3; }; "
@@ -124,6 +124,8 @@ def video_script(options: VideoOptions, remote_port: int, width: int, height: in
         f"{ff} -vaapi_device $d {sample} {vaapi} -f null - >/dev/null 2>&1 && "
         "{ echo VTM:vaapi >&2; "
         f"exec {ff} -vaapi_device $d {source} {vaapi} {target}; }}; done; "
+        f"{ff} {sample} {cpu} -f null - >/dev/null 2>&1 || "
+        "{ echo VTM:nohevc >&2; exit 6; }; "
         "echo VTM:cpu $E >&2; "
         f"exec {ff} {source} {cpu} {target}"
     )
@@ -185,9 +187,11 @@ def des_encrypt(key: bytes, block: bytes) -> bytes:
 class RfbInput:
     """Minimal VNC client: it sends input and asks for images only if told how (`levels`)."""
 
-    def __init__(self, port: int, password: str, on_clipboard, on_close, levels=None, on_image=None):
+    def __init__(self, port: int, password: str, on_clipboard, on_close, levels=None, on_image=None,
+                 show_remote_cursor=False):
         self.password, self.on_clipboard, self.on_close = password, on_clipboard, on_close
         self.levels, self.on_image = levels, on_image
+        self.show_remote_cursor = show_remote_cursor
         self.images, self.asked = None, 0.0
         try:
             self.sock = socket.create_connection(("127.0.0.1", port), 10)
@@ -251,7 +255,7 @@ class RfbInput:
         if self.levels:
             from rfb_images import Images, setup_messages
             self.images = Images(self.recv, self.width, self.height)
-            self.sock.sendall(setup_messages(*self.levels))
+            self.sock.sendall(setup_messages(*self.levels, show_remote_cursor=self.show_remote_cursor))
             self.ask_image(whole=True)
         else:
             self.sock.sendall(struct.pack("!BxHi", 2, 1, 0))    # Raw only
@@ -376,10 +380,10 @@ class VideoWindow:
         pg = self.pg
         self.rfb = RfbInput(self.options.vnc_port, self.options.password,
                             lambda text: self.post("clip", text), lambda error: self.post("vnc_closed", error),
-                            self.options.images, self.new_image)
+                            self.options.images, self.new_image, self.options.show_remote_cursor)
         self.width, self.height = self.rfb.width, self.rfb.height
         if not self.options.images:
-            self.width, self.height = self.width & ~1, self.height & ~1         # H.264 wants even sizes
+            self.width, self.height = self.width & ~1, self.height & ~1         # H.265 wants even sizes
         try:
             pg.display.init()
             pg.font.init()
@@ -437,7 +441,7 @@ class VideoWindow:
         name = f" {self.options.name}" if self.options.name else ""
         extra = (f" as {self.user}" if self.user != self.options.user else "") + extra
         if not self.options.images:
-            extra = f" - {names.get(self.encoder, self.encoder)}{extra}"
+            extra = f" - H.265 - {names.get(self.encoder, self.encoder)}{extra}"
         self.pg.display.set_caption(f"Display :{self.options.disp}{name} - {self.width}x{self.height}{extra}")
 
     # ── other threads ──
@@ -461,29 +465,23 @@ class VideoWindow:
                 self.notes.append(line)
 
     def read_video(self) -> None:
-        """Read the FLV stream and decode each frame at once."""
-        read = self.stream.stdout.read
-        codec = None
+        """Decode raw HEVC (Annex B). A pipe read can split or combine access units."""
+        pipe = self.stream.stdout
+        read = getattr(pipe, "read1", pipe.read)     # never wait for a whole buffer on a quiet screen
         try:
-            if read(13)[:3] == b"FLV":
-                while True:
-                    head = read(11)
-                    if len(head) < 11:
-                        break
-                    body = read(int.from_bytes(head[1:4], "big"))
-                    if len(read(4)) < 4:
-                        break
-                    self.bytes += len(body) + 15
-                    if head[0] != 9 or len(body) < 5:
-                        continue
-                    if body[1] == 0:        # decoder configuration
-                        codec = self.av.CodecContext.create("h264", "r")
-                        codec.extradata = body[5:]
-                        codec.thread_type = "SLICE"                 # no delay
-                        codec.flags = int(codec.flags) | 0x80000    # LOW_DELAY
-                    elif body[1] == 1 and codec is not None:
-                        for frame in codec.decode(self.av.Packet(body[5:])):
-                            self.new_frame(frame)
+            codec = self.av.CodecContext.create("hevc", "r")
+            codec.thread_type = "SLICE"
+            codec.flags = int(codec.flags) | 0x80000    # LOW_DELAY
+            while True:
+                data = read(65536)
+                self.bytes += len(data)
+                for packet in codec.parse(data):       # also flush the last access unit at EOF
+                    for frame in codec.decode(packet):
+                        self.new_frame(frame)
+                if not data:
+                    break
+            for frame in codec.decode(None):
+                self.new_frame(frame)
         except (OSError, ValueError, self.av.error.FFmpegError) as exc:
             self.notes.append(str(exc))
         self.post("video_closed")
@@ -562,6 +560,9 @@ class VideoWindow:
             if name == "noffmpeg":
                 raise VideoError("ffmpeg is missing on the server. Install it there with:\n\n"
                                  "sudo apt install ffmpeg")
+            if name == "nohevc":
+                raise VideoError("The server needs FFmpeg with an H.265 encoder "
+                                 "(hevc_nvenc, hevc_vaapi or libx265).")
             self.encoder = name
             self.set_title()
             if name == "cpu":

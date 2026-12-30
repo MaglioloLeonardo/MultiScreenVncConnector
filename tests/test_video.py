@@ -1,4 +1,4 @@
-"""Tests of Video mode: the real plink and window, a fake server that sends a real H.264 stream.
+"""Tests of Video mode: the real plink and window, a fake server that sends a real H.265 stream.
 
 They need PyAV and pygame-ce. RustDesk is not involved.
 """
@@ -21,7 +21,7 @@ LIBRARIES = not app.video_libraries_missing()
 ORANGE = 235, 120, 20
 
 
-def h264_stream(size, color=ORANGE):
+def hevc_stream(size, color=ORANGE):
     """A function for the fake SSH server: what ffmpeg would send, one plain color."""
     def run(command, stdout, write_stderr):
         import av
@@ -29,10 +29,11 @@ def h264_stream(size, color=ORANGE):
         frame = av.VideoFrame(*size, "rgb24")
         plane = frame.planes[0]
         plane.update((bytes(color) * size[0]).ljust(plane.line_size, b"\0") * size[1])
-        with av.open(stdout, "w", format="flv", options={"flvflags": "no_duration_filesize"}) as out:
-            stream = out.add_stream("libx264", rate=30)
+        with av.open(stdout, "w", format="hevc") as out:
+            stream = out.add_stream("libx265", rate=30)
             stream.width, stream.height, stream.pix_fmt = *size, "yuv420p"
-            stream.options = {"tune": "zerolatency", "preset": "ultrafast"}
+            stream.options = {"tune": "zerolatency", "preset": "ultrafast",
+                              "x265-params": "pools=2:log-level=error"}
             stream.time_base = Fraction(1, 30)
             for i in range(30 * 60):
                 picture = frame.reformat(format="yuv420p")
@@ -51,38 +52,38 @@ class Video(test_window.Window):
 
     def setUp(self):
         super().setUp()
-        self.server.run_command = h264_stream((480, 270))
+        self.server.run_command = hevc_stream((480, 270))
 
-    def open(self, disp=101):
+    def open(self, disp=102):
         """Click Open screen and wait for the picture. Returns the window."""
         self.window.rows[disp].screen.invoke()
         self.until(lambda: "fps" in self.title(disp), timeout=20)
         return self.hwnd(disp)
 
-    def windows(self, disp=101):
+    def windows(self, disp=102):
         screen = self.window._screen(disp)
         return shown(screen.proc.pid) if screen and screen.compressed else []
 
-    def hwnd(self, disp=101):
+    def hwnd(self, disp=102):
         return self.windows(disp)[0][0]
 
-    def title(self, disp=101):
+    def title(self, disp=102):
         return next((t for _, _, t in self.windows(disp)), "")
 
     def test_one_click_shows_the_picture(self):
-        self.settings["names"] = {"101": "Office"}
+        self.settings["names"] = {"102": "Office"}
         hwnd = self.open()
-        self.assertRegex(self.title(), r"Display :101 Office - 480x270 - NVIDIA GPU - \d+ fps, [\d.]+ Mbit/s")
-        self.assertIn("Screen open, compressed.", self.window.describe(101)[1])
+        self.assertRegex(self.title(), r"Display :102 Office - 480x270 - H[.]265 - NVIDIA GPU - \d+ fps, [\d.]+ Mbit/s")
+        self.assertIn("Screen open, compressed.", self.window.describe(102)[1])
         command, = [detail for _, name, detail in self.server.events if name == "exec"]
         self.assertIn("-video_size 480x270", command)
         self.assertIn(f"-cq {app.PROFILES['slow'].quality} ", command)
         self.assertIn(f"-maxrate {app.PROFILES['slow'].mbit}M ", command)
         near = lambda: all(abs(a - b) < 12 for a, b in zip(pixel(hwnd, 200, 100), ORANGE))
         self.until(near)
-        first = self.window.screens[101]
-        self.window.rows[101].screen.invoke()       # already open: it comes to the front, no other opens
-        self.assertIs(self.window.screens[101], first)
+        first = self.window.screens[102]
+        self.window.rows[102].screen.invoke()       # already open: it comes to the front, no other opens
+        self.assertIs(self.window.screens[102], first)
 
     def test_mouse_and_keyboard_reach_the_server(self):
         hwnd = self.open()
@@ -97,7 +98,7 @@ class Video(test_window.Window):
 
     def test_pointer_position_follows_the_size_of_the_window(self):
         from video_window import VideoOptions, VideoWindow
-        window = VideoWindow(VideoOptions(101, 0, ""), 0, None)
+        window = VideoWindow(VideoOptions(102, 0, ""), 0, None)
         window.width, window.height, window.view = 1920, 1080, (0, 60, 960, 540)
         window.rfb = mock.Mock()
         for mouse, there in (((480, 330), (960, 540)), ((0, 0), (0, 0)), ((5000, 5000), (1919, 1079))):
@@ -121,8 +122,9 @@ class Video(test_window.Window):
         self.open()
 
     def test_comes_back_after_a_drop(self):
+        self.settings["auto_reconnect"] = True
         self.open()
-        first = self.window.screens[101].proc
+        first = self.window.screens[102].proc
         self.server.drop_all("fin")
         self.until(lambda: self.states()[0] == app.WAITING)
         self.assertIsNotNone(first.wait(2))
@@ -130,21 +132,21 @@ class Video(test_window.Window):
 
     def test_switch_changes_an_open_screen_in_the_same_place(self):
         self.open()
-        first = self.window.screens[101].proc
-        kind, place = app.system.window_place(self.window.screens[101].proc.pid)
+        first = self.window.screens[102].proc
+        kind, place = app.system.window_place(self.window.screens[102].proc.pid)
         place = moved(place, 83)
-        app.system.set_window_place(self.window.screens[101].proc.pid, kind, place)
-        self.window.rows[101].switch.invoke()               # off
-        self.until(lambda: self.window._screen(101) and not self.window.screens[101].compressed
-                   and app.system.window_place(self.window.screens[101].proc.pid))
-        self.until(lambda: not self.window.screens[101].place)
-        self.assertEqual(self.window.describe(101)[1].split(". ")[1], "Screen open.")
-        self.assertEqual(corner(app.system.window_place(self.window.screens[101].proc.pid)[1]), corner(place))
+        app.system.set_window_place(self.window.screens[102].proc.pid, kind, place)
+        self.window.rows[102].switch.invoke()               # off
+        self.until(lambda: self.window._screen(102) and not self.window.screens[102].compressed
+                   and app.system.window_place(self.window.screens[102].proc.pid))
+        self.until(lambda: not self.window.screens[102].place)
+        self.assertEqual(self.window.describe(102)[1].split(". ")[1], "Screen open.")
+        self.assertEqual(corner(app.system.window_place(self.window.screens[102].proc.pid)[1]), corner(place))
         self.assertIsNotNone(first.poll())
-        self.window.rows[101].switch.invoke()               # and on again
+        self.window.rows[102].switch.invoke()               # and on again
         self.until(lambda: "fps" in self.title(), timeout=20)
-        self.until(lambda: not self.window.screens[101].place)
-        self.assertEqual(corner(app.system.window_place(self.window.screens[101].proc.pid)[1]), corner(place))
+        self.until(lambda: not self.window.screens[102].place)
+        self.assertEqual(corner(app.system.window_place(self.window.screens[102].proc.pid)[1]), corner(place))
         self.assertEqual(self.server.count("auth-ok"), 3)   # the tunnel was never touched
 
     def test_another_user_reaches_the_video_too(self):
@@ -155,17 +157,17 @@ class Video(test_window.Window):
 
     def test_closing_the_window_ends_plink_and_the_remote_command(self):
         hwnd = self.open()
-        proc = self.window.screens[101].proc
+        proc = self.window.screens[102].proc
         self.assertEqual(len(self.server.connections), 2)
         close(hwnd)
         self.assertEqual(proc.wait(5), 0)
         self.until(lambda: len(self.server.connections) == 1)       # only the tunnel is left
         self.assertEqual(self.states()[0], app.OPEN)
-        self.assertNotIn("Screen open", self.window.describe(101)[1])
+        self.assertNotIn("Screen open", self.window.describe(102)[1])
 
     def test_killing_the_video_process_ends_its_plink(self):
         self.open()
-        self.window.rows[101].tunnel.invoke()
+        self.window.rows[102].tunnel.invoke()
         self.until(lambda: not self.server.connections)
 
     def test_new_speed_reaches_the_video(self):
@@ -177,24 +179,24 @@ class Video(test_window.Window):
 
     def test_error_on_the_server_is_explained(self):
         def no_screen(command, stdout, write_stderr):
-            write_stderr("VTM:noscreen\nScreen wanted: :101\nScreens present: X0\n")
+            write_stderr("VTM:noscreen\nScreen wanted: :102\nScreens present: X0\n")
             return 4
         self.server.run_command = no_screen
-        self.window.rows[101].screen.invoke()
+        self.window.rows[102].screen.invoke()
         text = self.box_text()
         self.assertIn("there is no screen to capture", text)
         self.assertIn("Screens present: X0", text)
         self.assertNotIn("channel", text)                           # nothing of plink's own chatter
         self.assertIn("Open the display without compression?", text)
-        answer_yes(self.window.screens[101].proc.pid)
+        answer_yes(self.window.screens[102].proc.pid)
         self.until(lambda: any(c.state == "ready" for c in self.vnc.clients))
-        self.assertFalse(self.window.screens[101].compressed or self.window.rows[101].compression.get())
-        self.assertEqual(app.Settings(self.settings.path)["compression"]["101"], False)
+        self.assertFalse(self.window.screens[102].compressed or self.window.rows[102].compression.get())
+        self.assertEqual(app.Settings(self.settings.path)["compression"]["102"], False)
 
     def box_text(self):
         """Wait for the error message and read it."""
-        self.until(lambda: self.window._screen(101) and question(self.window.screens[101].proc.pid), timeout=20)
-        return question(self.window.screens[101].proc.pid)
+        self.until(lambda: self.window._screen(102) and question(self.window.screens[102].proc.pid), timeout=20)
+        return question(self.window.screens[102].proc.pid)
 
     def logins(self):
         return [detail.split()[-1] for _, name, detail in self.server.events if name == "auth-ok"]
@@ -203,7 +205,7 @@ class Video(test_window.Window):
         """The server lets only that user capture the screen, as X does."""
         def run(command, stdout, write_stderr):
             if self.logins()[-1] == owner:
-                return h264_stream((480, 270))(command, stdout, write_stderr)
+                return hevc_stream((480, 270))(command, stdout, write_stderr)
             write_stderr(f"VTM:denied {owner}\nAuthorization required, but no authorization protocol specified\n")
             return 5
         self.server.run_command = run
@@ -220,7 +222,7 @@ class Video(test_window.Window):
 
     def test_display_of_an_unknown_user_is_explained(self):
         self.screen_of("zoe")
-        self.window.rows[101].screen.invoke()
+        self.window.rows[102].screen.invoke()
         text = self.box_text()
         self.assertIn("does not let tester capture", text)
         self.assertIn("choose or add zoe", text)
@@ -229,7 +231,7 @@ class Video(test_window.Window):
     def test_password_is_not_on_the_command_line_or_left_on_disk(self):
         import tempfile
         self.open()
-        screen = self.window.screens[101]
+        screen = self.window.screens[102]
         self.assertNotIn(app.SERVER.password, " ".join(screen.proc.args))
         self.assertEqual(list(Path(tempfile.gettempdir()).glob("vtm-*")), [])
 

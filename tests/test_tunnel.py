@@ -78,7 +78,7 @@ class Tunnel:
         self.log = []
         app.SERVER.ssh_port = server.port
         self.session = app.Session(
-            101, PLINK, host_key=lambda: server.fingerprint if key is None else key,
+            102, PLINK, host_key=lambda: server.fingerprint if key is None else key,
             auto_reconnect=lambda: reconnect, post=lambda _s, kind, value: self.events.put((kind, value)),
             job=app.system.ChildJob(), previous=previous)
         self.session.port = port or free_port()
@@ -216,7 +216,7 @@ class RealPlink(unittest.TestCase):
             for i, profile in enumerate(app.PROFILES.values()):
                 with self.subTest(profile.title):
                     # With another user folder it leaves TightVNC's settings alone.
-                    proc = subprocess.Popen(app.viewer_command(VIEWER, 101, profile, i == 1, False),
+                    proc = subprocess.Popen(app.viewer_command(VIEWER, 102, profile, i == 1, False),
                                             env={**os.environ, "USERPROFILE": home})
                     try:
                         client = vnc.wait_for_client("ready", index=i, timeout=8)
@@ -274,7 +274,8 @@ class SavedSettings(unittest.TestCase):
 
     def test_everything_survives_a_restart(self):
         changes = {"profile": "fast", "view_only": True, "fullscreen": True, "fit": False,
-                   "auto_reconnect": False, "names": {"101": "Office"}, "compression": {"102": False},
+                   "auto_reconnect": True, "show_remote_cursor": True, "skip_version": "1.1.0",
+                   "github_token": "keyring", "names": {"103": "Office"}, "compression": {"102": False},
                    "user": "anna", "users": ["anna"], "passwords": {"anna": app.system.encrypt("anna", "hers")},
                    "window": {"place": "+10+20", "log": True}, "host_keys": {"a:1": "SHA256:x"},
                    "server": {"host": "a", "users": ["b"]}, "plink_path": r"C:\p.exe", "viewer_path": r"C:\v.exe"}
@@ -313,13 +314,13 @@ class SavedSettings(unittest.TestCase):
 
 
 class Unchanged(unittest.TestCase):
-    """Displays and ports must stay the same as ever."""
+    """The remaining displays must keep their original numbers and ports."""
 
     def test_connection(self):
         self.assertEqual(ORIGINAL, {
             "TVNVIEWER": r"C:\Program Files\TightVNC\tvnviewer.exe",
-            "DISPLAYS": [101, 102, 103, 104, 105]})
-        self.assertEqual([app.port_for(d) for d in ORIGINAL["DISPLAYS"]], [6001, 6002, 6003, 6004, 6005])
+            "DISPLAYS": [102, 103, 104, 105]})
+        self.assertEqual([app.port_for(d) for d in ORIGINAL["DISPLAYS"]], [6002, 6003, 6004, 6005])
 
 
 if __name__ == "__main__":

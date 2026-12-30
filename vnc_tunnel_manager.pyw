@@ -2,7 +2,7 @@
 
 Opens SSH tunnels to the server with plink (PuTTY) and shows its displays through them, either as a
 video compressed by the server's graphics card (compression on) or as VNC images (off): with TightVNC
-Viewer on Windows, in the window of the video on Linux. If the server does not answer directly it gets
+Viewer on Windows by default, in the built-in window on Linux or with the remote cursor enabled. If the server does not answer directly it gets
 there through RustDesk. At startup it checks that the programs it needs are there.
 
 It only uses Python's standard library (3.9 or later, with Tkinter). The window of the video also needs
@@ -36,11 +36,13 @@ if sys.platform == "win32":
     import system_windows as system
 else:
     import system_linux as system
+import presence
+import updater
 from drawing import icon_parts, make_dot, make_icon, make_switch
 
 # ───────────────────────── Connection ─────────────────────────
 TVNVIEWER = r"C:\Program Files\TightVNC\tvnviewer.exe"
-DISPLAYS = [101, 102, 103, 104, 105]
+DISPLAYS = [102, 103, 104, 105]
 # Local port of the tunnel to the server's SSH that the user may already have opened in RustDesk.
 RUSTDESK_MANUAL_PORT = 2222
 
@@ -163,9 +165,12 @@ class Settings:
         "view_only": False,
         "fullscreen": False,
         "fit": True,            # shrinks displays larger than the monitor
-        "auto_reconnect": True,
-        "names": {},            # "101" -> name chosen by the user
-        "compression": {},      # "101" -> False where the user turned it off
+        "auto_reconnect": False,
+        "show_remote_cursor": False,
+        "skip_version": "",
+        "github_token": "",
+        "names": {},            # "102" -> name chosen by the user
+        "compression": {},      # "102" -> False where the user turned it off
         "user": "",             # the user name on the server; empty until it is asked
         "users": [],            # names added to the server's
         "passwords": {},        # user name -> its password, if not the usual one (see `system.encrypt`)
@@ -267,7 +272,8 @@ TOOLS = (PLINK, VIEWER, RUSTDESK) if TIGHTVNC else (PLINK, RUSTDESK)
 
 
 def missing_tools(settings: Settings) -> list[Tool]:
-    return [tool for tool in TOOLS if (tool is not RUSTDESK or SERVER.rustdesk_id) and not find_tool(tool, settings)]
+    return [tool for tool in TOOLS if (tool is not RUSTDESK or SERVER.rustdesk_id)
+            and (tool is not VIEWER or not settings["show_remote_cursor"]) and not find_tool(tool, settings)]
 
 
 def find_tool(tool: Tool, settings: Settings) -> str:
@@ -1218,16 +1224,16 @@ PROFILES = {
 @dataclass
 class Screen:
     """An open window on a display."""
-    compressed: bool            # the compressed video, or else TightVNC
+    compressed: bool            # H.265 or ordinary VNC
     proc: subprocess.Popen
     started: float
     place: tuple | None = None  # where the window has to go, until it gets there
     placed: float = 0.0         # when it was first put there
 
 
-# Main window of a screen without compression (False) and with it (True), to swap one for the other.
-WINDOW_CLASS = {False: "tvnviewer-session-window" if TIGHTVNC else system.VIDEO_WINDOW_CLASS,
-                True: system.VIDEO_WINDOW_CLASS}
+def builtin_viewer(settings: Settings, compressed: bool) -> bool:
+    # The internal RFB client can ask the server to paint the shared pointer in its images.
+    return compressed or not TIGHTVNC or settings["show_remote_cursor"]
 
 
 def viewer_command(viewer: str, disp: int, profile: Profile, view_only: bool,
@@ -1332,7 +1338,8 @@ def run_video(options: dict) -> int:
             VideoOptions(disp, options["vnc_port"], SERVER.password[:8], options["name"], profile.mbit,
                          profile.quality, options["fullscreen"], options["view_only"],
                          options["user"], tuple(options["users"]), None if compressed else profile.levels,
-                         compressed or options["fit"], icon_parts(COLORS)),
+                         compressed or options["fit"], show_remote_cursor=options.get("show_remote_cursor", False),
+                         icon=icon_parts(COLORS)),
             options["vnc_port"], lambda script, user: RemoteCommand(options, script, user)).run()
     except (VideoError, OSError) as exc:
         if not compressed:
@@ -1464,9 +1471,13 @@ class Row:
         self.name = ttk.Label(parent, style="Name.TLabel")
         self.name.grid(row=line, column=1, sticky="w", padx=(0, px(14)), **pad)
 
-        self.text = ttk.Label(parent, style="Status.TLabel", justify="left")
-        self.text.grid(row=line, column=2, sticky="ew", **pad)
-        self.text.bind("<Configure>", lambda e: self.text.configure(wraplength=max(e.width, 60)))
+        status = ttk.Frame(parent, style="Card.TFrame")
+        status.grid(row=line, column=2, sticky="ew", **pad)
+        self.text = ttk.Label(status, style="Status.TLabel", justify="left")
+        self.viewers = ttk.Label(status, style="Column.TLabel", justify="left", wraplength=px(240))
+        for label in (self.text, self.viewers):
+            label.pack(fill="x")
+            label.bind("<Configure>", lambda e: e.widget.configure(wraplength=max(e.width, 60)))
 
         self.screen = ttk.Button(parent, text="Open screen", style="Primary.TButton", width=12,
                                  command=lambda: app.open_screen(disp))
@@ -1498,6 +1509,12 @@ class Row:
         self.name.configure(text=f"Display :{disp}" + (f"  {name}" if name else ""))
 
         color, text, button, enabled, error = app.describe(disp)
+        if app.viewers is None:
+            names = "Unavailable" if app.viewers_failed else "—"
+        else:
+            names = ", ".join(app.viewers[disp]) or "Nobody"
+        self.viewers.configure(text=f"Viewing · {names}",
+                               foreground=COLORS["ok" if app.viewers and app.viewers[disp] else "muted"])
         self.dot.configure(image=app.dots[color])
         self.text.configure(text=text, style="Error.TLabel" if error else "Status.TLabel")
         self.tunnel.configure(text=button, state="normal" if enabled else "disabled")
@@ -1516,6 +1533,10 @@ class TunnelManagerApp:
         self.events: queue.Queue = queue.Queue()
         self.sessions: dict[int, Session] = {}
         self.status = {d: Status(CLOSED) for d in DISPLAYS}
+        self.viewers: dict[int, tuple[str, ...]] | None = None
+        self.checking_viewers = self.viewers_failed = False
+        self.viewer_thread = None
+        self.refused_viewer_key = None
         self.foreign: dict[int, int] = {}           # display -> PID of whoever holds its port
         self.screens: dict[int, Screen] = {}        # display -> its open window
         self.open_next: dict[int, Screen | None] = {}   # screens to open with the tunnel -> the one they replace
@@ -1533,6 +1554,9 @@ class TunnelManagerApp:
         self.log_open = False
         self.setup: SetupWindow | None = None
         self.closing = False
+        self.updating = False
+        self.token = ""
+        self.installation = None
 
         master.title(APP_NAME)
         self.icon = make_icon(master, COLORS)
@@ -1552,6 +1576,9 @@ class TunnelManagerApp:
         self._find_server()
         self._repeat("pump", self.POLL_MS, self._pump)
         self._repeat("tick", self.TICK_MS, self._rescan)
+        self._repeat("viewers", 60_000, self._refresh_viewers)
+        self._later("check_viewers", 1000, self._refresh_viewers)
+        self._later("check_updates", 500, lambda: self.check_updates(manual=False))
         if missing_tools(self.settings) or not SERVER.host:
             master.after(200, self.open_setup)
 
@@ -1586,10 +1613,12 @@ class TunnelManagerApp:
         self.user_var = tk.StringVar(self.master)
         self.address = ttk.Label(account, style="Muted.TLabel")
         self.address.grid(row=0, column=2, padx=(px(6), 0))
+        self.update_button = ttk.Button(head, text="Update…", command=self.check_updates)
+        self.update_button.grid(row=0, column=1, rowspan=2, padx=px(6))
         self.rustdesk_button = ttk.Button(head, width=14, command=self.toggle_rustdesk)
-        self.rustdesk_button.grid(row=0, column=1, rowspan=2, padx=(px(14), px(6)))
+        self.rustdesk_button.grid(row=0, column=2, rowspan=2, padx=(px(14), px(6)))
         ttk.Button(head, text="Required programs…", command=self.open_setup).grid(
-            row=0, column=2, rowspan=2)
+            row=0, column=3, rowspan=2)
 
         border = ttk.Frame(outer, style="Border.TFrame", padding=1)
         border.grid(row=1, column=0, sticky="ew")
@@ -1640,6 +1669,10 @@ class TunnelManagerApp:
             ttk.Checkbutton(options, text=text, variable=var,
                             command=lambda key=key, var=var: self._save(key, var.get())
                             ).grid(row=0, column=i, padx=(0, px(14)))
+        self.cursor_var = tk.BooleanVar(value=self.settings["show_remote_cursor"])
+        self.cursor_button = ttk.Checkbutton(options, text="Show remote cursor",
+                                             variable=self.cursor_var, command=self._cursor_changed)
+        self.cursor_button.grid(row=0, column=3, sticky="w")
         self.log_button = ttk.Button(options, text="Show log", width=9, command=self.toggle_log)
         self.log_button.grid(row=0, column=4, sticky="e", padx=(px(14), 0))
 
@@ -1738,6 +1771,16 @@ class TunnelManagerApp:
                     self.status[disp] = Status(FAILED, detail=st.detail)
             self.render()
 
+    def _cursor_changed(self) -> None:
+        on = self.cursor_var.get()
+        if on and video_libraries_missing():
+            self.cursor_var.set(False)
+            messagebox.showerror(APP_NAME, "The remote cursor needs the built-in viewer.\n\n"
+                                 f"{system.PIP} install av pygame-ce", parent=self.master)
+            return
+        self._save("show_remote_cursor", on)
+        self._reopen(d for d in DISPLAYS if self._screen(d))
+
     def _speed_chosen(self) -> None:
         key = self.speed_var.get()
         if key == self.settings["profile"]:
@@ -1789,9 +1832,12 @@ class TunnelManagerApp:
 
     def use_server(self, found: Server) -> None:
         if found != SERVER:
+            self.refused_viewer_key = None
+            self.viewers = None
             self.stop_all()
             self.route.forget()
             SERVER.take(found)
+        self._later("check_viewers", 1000, self._refresh_viewers)
         self._save("server", SERVER.to_save())      # even if it is the same: what was saved may be unreadable
         self.log("the server's data has been read from the file and saved")
         self.render()
@@ -1832,6 +1878,8 @@ class TunnelManagerApp:
             self._save("users", [*settings["users"], name])
         self._save("user", name)
         if name != before:
+            self.viewers = None
+            self._later("check_viewers", 1000, self._refresh_viewers)
             self.log(f"user name: {name}")
             if before:
                 self._reconnect()
@@ -1869,6 +1917,7 @@ class TunnelManagerApp:
         if password is None:
             return False
         self._forget_password(user)
+        self.refused_viewer_key = None
         if password:
             self._save("passwords", {**self.settings["passwords"], user: system.encrypt(user, password)})
         return True
@@ -1901,6 +1950,208 @@ class TunnelManagerApp:
             self.start_queue.clear()
             for disp in waiting:
                 self.open_next.pop(disp, None)
+        self.render()
+
+    # ── GitHub updates ──
+    def _github_token(self) -> str:
+        if self.token:
+            return self.token
+        saved = self.settings["github_token"]
+        if saved:
+            try:
+                self.token = system.decrypt(updater.TOKEN_KEY, saved)
+            except (OSError, ValueError):
+                self.log("The saved GitHub token could not be opened.")
+        return self.token or os.getenv("GH_TOKEN", "").strip() or os.getenv("GITHUB_TOKEN", "").strip()
+
+    def change_token(self) -> bool:
+        parent = self.setup if self.setup and self.setup.winfo_exists() else self.master
+        value = simpledialog.askstring("GitHub updates",
+            "Enter a GitHub token with read access to repository contents.\n"
+            "Leave it empty to forget the saved token.", show="*", parent=parent)
+        if value is None:
+            return False
+        self.token = value.strip()
+        if not self.token:
+            system.forget(updater.TOKEN_KEY, self.settings["github_token"])
+            self._save("github_token", "")
+            self.update_button.configure(text="Update · Set token…")
+            return False
+        try:
+            saved = system.encrypt(updater.TOKEN_KEY, self.token)
+        except OSError:
+            saved = ""
+        if saved.startswith("plain:"):        # never persist a GitHub token in plaintext
+            saved = ""
+        self._save("github_token", saved)
+        self.update_button.configure(text="Update…")
+        if not saved or self.settings.problem:
+            messagebox.showwarning(APP_NAME, "The token is available only until you quit. "
+                "To check at every startup, unlock the desktop keyring or set GH_TOKEN.", parent=parent)
+        return True
+
+    def check_updates(self, manual=True) -> None:
+        if self.updating:
+            return
+        if not self._github_token():
+            if not manual:
+                self.update_button.configure(text="Update · Set token…")
+                return
+            if not self.change_token():
+                return
+        self._update_worker(manual)
+
+    def _update_worker(self, manual, update=None) -> None:
+        self.updating = True
+        token = self._github_token()
+        self.update_button.configure(text="Downloading…" if update else "Checking…", state="disabled")
+
+        def run():
+            result, error = None, ""
+            try:
+                result = updater.prepare(update, token) if update else updater.latest(token)
+            except updater.UpdateError as exc:
+                error = str(exc)
+            except Exception as exc:
+                # A library exception may contain a signed URL. Do not copy it to the log.
+                error = f"Could not {'prepare' if update else 'check for'} the update ({type(exc).__name__})."
+            self._post(None, "update", (manual, result, error))
+
+        threading.Thread(target=run, daemon=True, name="github-update").start()
+
+    def _update_ready(self, manual, result, error) -> None:
+        if self.closing:
+            if isinstance(result, updater.Installation):
+                result.discard()
+            return
+        if self.master.grab_current() is not None:
+            self._later("show_update", 400, lambda: self._update_ready(manual, result, error))
+            return
+        self.updating = False
+        self.update_button.configure(state="normal", text="Update…")
+        if error:
+            self.log(error)
+            self.update_button.configure(text="Update · Retry…")
+            if manual:
+                messagebox.showerror("GitHub updates", error + "\n\nYou can change the GitHub token "
+                                    "in Required programs.", parent=self.master)
+        elif isinstance(result, updater.Installation):
+            self.installation = result
+            self.quit()
+            if not self.closing:
+                self.installation = None
+                result.discard()
+        elif result is None:
+            if manual:
+                messagebox.showinfo(APP_NAME, f"Version {updater.VERSION} is up to date.", parent=self.master)
+        elif manual or self.settings["skip_version"] != result.version:
+            choice = self._ask_update(result.version)
+            if choice == "skip":
+                self._save("skip_version", result.version)
+            elif choice == "install":
+                self._update_worker(True, result)
+
+    def _ask_update(self, version) -> str:
+        dialog = tk.Toplevel(self.master, bg=COLORS["bg"])
+        dialog.title("GitHub update")
+        dialog.transient(self.master)
+        dialog.resizable(False, False)
+        body = ttk.Frame(dialog, padding=self.px(18))
+        body.pack()
+        ttk.Label(body, text=f"Version {version} is available", style="Title.TLabel").pack(anchor="w")
+        ttk.Label(body, text=f"Installed version {updater.VERSION}. Installing restarts the program "
+                             "and keeps your settings.", wraplength=self.px(420)).pack(anchor="w", pady=self.px(12))
+        actions = ttk.Frame(body)
+        actions.pack(fill="x")
+        answer = "later"
+
+        def choose(value):
+            nonlocal answer
+            answer = value
+            dialog.destroy()
+
+        for text, value in (("Install and restart", "install"), ("Later", "later"), ("Skip this version", "skip")):
+            ttk.Button(actions, text=text, style="Primary.TButton" if value == "install" else "TButton",
+                       command=lambda v=value: choose(v)).pack(side="left", padx=self.px(3))
+        dialog.bind("<Escape>", lambda _: dialog.destroy())
+        make_modal(dialog)
+        dialog.wait_window()
+        return answer
+
+    # ── viewers on the server ──
+    def _presence_key(self):
+        return host_id(), self.settings.user(), self.settings["host_keys"].get(host_id(), "")
+
+    def _refresh_viewers(self) -> None:
+        key = self._presence_key()
+        if self.checking_viewers or self.closing:
+            return
+        if not SERVER.host or not key[1] or not key[2] or key == self.refused_viewer_key:
+            self.viewers = None
+            return
+        active = next((self.sessions[d] for d in self.sessions if self.status[d].state == OPEN), None)
+        if not active and any(s.state in (CONNECTING, WAITING) or s.code in ("auth", "key_changed")
+                              for s in self.status.values()):
+            self.viewers = None
+            return
+        # Do not open a new RustDesk session just to poll. An existing tunnel already
+        # knows the right SSH endpoint, including a manual RustDesk forward.
+        endpoint = active.endpoint if active else (SERVER.host, SERVER.ssh_port)
+        plink = active.plink if active else find_tool(PLINK, self.settings)
+        if not plink:
+            self.viewers = None
+            return
+        self.checking_viewers = True
+        args = key, plink, endpoint, self.settings.login()
+        self.viewer_thread = threading.Thread(target=self._read_viewers, args=args, name="viewers", daemon=True)
+        self.viewer_thread.start()
+
+    def _read_viewers(self, key, plink, endpoint, login) -> None:
+        result, password_file, refused = None, "", False
+        try:
+            password_file = write_password_file(plink, login[1])
+            if not password_file:       # no background passwords on the command line
+                return
+            cmd = ssh_command(plink, *endpoint, key[2], login, password_file, "-T")
+            cmd.append(presence.script({d: port_for(d) for d in DISPLAYS}))
+            with subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, **system.POPEN) as proc:
+                self.job.add(proc)
+                deadline = time.monotonic() + 15
+                while not self.closing and time.monotonic() < deadline:
+                    try:
+                        output, errors = proc.communicate(timeout=0.25)
+                        break
+                    except subprocess.TimeoutExpired:
+                        continue
+                else:
+                    proc.kill()
+                    return
+                if proc.returncode == 0:
+                    result = presence.parse(output.decode("utf-8", "replace"), DISPLAYS)
+                else:
+                    # Do not keep submitting a rejected password every minute.
+                    failure = PlinkOutput(0)
+                    failure.feed(errors.decode("utf-8", "replace"))
+                    refused = failure.verdict().code in ("auth", "key_changed")
+        except (OSError, ValueError):
+            pass
+        finally:
+            forget_password_file(password_file)
+            self._post(None, "viewers", (key, result, refused))
+
+    def _viewers_ready(self, key, result, refused) -> None:
+        self.checking_viewers = False
+        if key != self._presence_key():
+            self._refresh_viewers()
+            return
+        if refused:
+            self.refused_viewer_key = key
+            self.log("User checks paused after SSH refused access. Open a tunnel to resume.")
+        elif result is None and not self.viewers_failed:
+            self.log("Cannot read connected users over SSH. Check server access to /proc/net/tcp.")
+        self.viewers_failed = result is None
+        self.viewers = result
         self.render()
 
     # ── status shown ──
@@ -1958,7 +2209,7 @@ class TunnelManagerApp:
         startable = any(not self.is_active(d) and d not in self.foreign for d in DISPLAYS)
         self.start_all_button.configure(state="normal" if startable else "disabled")
         self.stop_all_button.configure(state="normal" if active or self.start_queue else "disabled")
-        shown = [(row.name.cget("text"), row.text.cget("text")) for row in self.rows.values()]
+        shown = [(row.name.cget("text"), row.text.cget("text"), row.viewers.cget("text")) for row in self.rows.values()]
         if shown != self.shown:
             self.shown = shown
             self._fit()
@@ -2090,6 +2341,8 @@ class TunnelManagerApp:
         if screen:
             screen.place = screen.place or system.window_place(screen.proc.pid)
             screen.proc.kill()
+            if not self.closing:
+                self._later("check_viewers", 1000, self._refresh_viewers)
         return screen
 
     def _can_open(self, disp: int) -> bool:
@@ -2097,7 +2350,7 @@ class TunnelManagerApp:
         libraries = "" if not video_libraries_missing() else (
             f" two Python libraries. Install them with:\n\n{system.PIP} install av pygame-ce\n\n"
             "The program in a single file already has them inside.")
-        if libraries and not TIGHTVNC:
+        if libraries and builtin_viewer(self.settings, False):
             messagebox.showerror(APP_NAME, "Showing the displays needs" + libraries, parent=self.master)
             return False
         if self.compressed(disp):
@@ -2113,7 +2366,7 @@ class TunnelManagerApp:
                                        parent=self.master):
                 return False
             self.set_compression(disp, False)
-        if TIGHTVNC and not find_tool(VIEWER, self.settings):
+        if not builtin_viewer(self.settings, False) and not find_tool(VIEWER, self.settings):
             self.open_setup()
             return False
         return True
@@ -2141,10 +2394,12 @@ class TunnelManagerApp:
         settings, compressed = self.settings, self.compressed(disp)
         profile = PROFILES.get(settings["profile"], PROFILES["slow"])
         try:
-            if compressed or not TIGHTVNC:
+            internal = builtin_viewer(settings, compressed)
+            if internal:
                 options = {
                     "disp": disp, "vnc_port": port_for(disp), "name": settings["names"].get(str(disp), ""),
                     "compressed": compressed, "profile": settings["profile"],
+                    "show_remote_cursor": settings["show_remote_cursor"],
                     "user": settings.login()[0], "users": settings.users(), "settings": str(settings.path),
                     "fullscreen": settings["fullscreen"], "view_only": settings["view_only"], "fit": settings["fit"]}
                 if compressed:              # it needs an SSH connection of its own
@@ -2165,17 +2420,23 @@ class TunnelManagerApp:
                                  parent=self.master)
             return
         place = before.place if before else None
-        if place and before.compressed != compressed:
-            place = WINDOW_CLASS[compressed], place[1]
+        if place:
+            kind = system.VIDEO_WINDOW_CLASS if internal else "tvnviewer-session-window"
+            place = kind, place[1]
         self.screens[disp] = Screen(compressed, proc, time.monotonic(), place)
+        self._later("check_viewers", 3000, self._refresh_viewers)
         self.log(f":{disp} opening the screen" + (", compressed" if compressed else ""))
         self.render()
 
     def _check_screens(self) -> None:
-        """Compression failed and the user chose to do without it."""
+        """Refresh viewers after a close and handle a switch to uncompressed viewing."""
         for disp, screen in list(self.screens.items()):
-            if screen.compressed and screen.proc.poll() == WITHOUT_COMPRESSION:
-                del self.screens[disp]
+            code = screen.proc.poll()
+            if code is None:
+                continue
+            del self.screens[disp]
+            self._later("check_viewers", 1000, self._refresh_viewers)
+            if screen.compressed and code == WITHOUT_COMPRESSION:
                 self.set_compression(disp, False)
                 self.open_screen(disp)
 
@@ -2200,7 +2461,11 @@ class TunnelManagerApp:
         try:
             while True:
                 session, kind, value = self.events.get_nowait()
-                if kind == "login":
+                if kind == "update":
+                    self.master.after_idle(self._update_ready, *value)
+                elif kind == "viewers":
+                    self._viewers_ready(*value)
+                elif kind == "login":
                     self.master.after_idle(self._sign_in_ended, *value)
                 elif kind == "log":
                     self.log(f":{session.disp} {value}")
@@ -2213,6 +2478,9 @@ class TunnelManagerApp:
             self.render()
 
     def _on_status(self, disp: int, st: "Status") -> None:
+        if st.state == OPEN and self.status[disp].state != OPEN:
+            self.refused_viewer_key = None
+            self._later("check_viewers", 1500, self._refresh_viewers)
         self.status[disp] = st
         if st.state in (WAITING, FAILED):
             dropped = self._drop_screen(disp)
@@ -2415,6 +2683,9 @@ class TunnelManagerApp:
                 parent=self.master):
             return
         self._save_window()
+        if self.installation and self.settings.problem:
+            messagebox.showerror(APP_NAME, "Cannot save the settings. Update cancelled.", parent=self.master)
+            return
         self.closing = True
         for timer in self.timers.values():
             self.master.after_cancel(timer)
@@ -2423,7 +2694,7 @@ class TunnelManagerApp:
                 self._drop_screen(disp)
         for session in self.sessions.values():
             session.stop()
-        for thread in (*self.sessions.values(), self.login_thread):
+        for thread in (*self.sessions.values(), self.login_thread, self.viewer_thread):
             if thread:
                 thread.join(2)
         self.route.rustdesk.stop()
@@ -2557,10 +2828,12 @@ class SetupWindow(tk.Toplevel):
 
         buttons = ttk.Frame(outer)
         buttons.grid(row=12, column=0, sticky="e", pady=(px(14), 0))
+        ttk.Button(buttons, text="GitHub token…", command=self.app.change_token).grid(
+            row=0, column=0, padx=(0, px(6)))
         self.again = ttk.Button(buttons, text="Check again", command=self.refresh)
-        self.again.grid(row=0, column=0, padx=(0, px(6)))
+        self.again.grid(row=0, column=1, padx=(0, px(6)))
         self.main = ttk.Button(buttons, style="Primary.TButton")
-        self.main.grid(row=0, column=1)
+        self.main.grid(row=0, column=2)
 
     def missing(self) -> list[Tool]:
         return missing_tools(self.app.settings)
@@ -2689,6 +2962,20 @@ class SetupWindow(tk.Toplevel):
 
 
 def main() -> None:
+    if sys.argv[1:2] == ["--check-install"]:
+        # No GUI, network or credentials during the updater's preflight.
+        try:
+            import video_window
+            if updater.FROZEN:
+                import av
+                import rfb_images
+                av.Codec("hevc", "r")
+                if not (TOOLS_DIR / PLINK.exe).is_file() or not (
+                        TOOLS_DIR / system.RUSTDESK_ARCHIVE.format(RUSTDESK_VERSION)).is_file():
+                    sys.exit(1)
+        except Exception:
+            sys.exit(1)
+        sys.exit(0 if sys.argv[2:] == [updater.VERSION] else 1)
     if sys.argv[1:2] == ["--video"]:
         sys.exit(run_video(json.loads(sys.argv[2])))
     if not system.only_instance(APP_NAME):
@@ -2699,6 +2986,11 @@ def main() -> None:
     root.report_callback_exception = lambda *error: app.log(
         "internal error: " + "".join(traceback.format_exception(*error)).strip())
     root.mainloop()
+    if app.installation:
+        try:
+            app.installation.restart()
+        except (OSError, updater.UpdateError) as exc:
+            system.show_error(APP_NAME, f"The update could not be completed.\n{exc}")
 
 
 if __name__ == "__main__":

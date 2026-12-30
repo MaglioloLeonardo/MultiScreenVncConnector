@@ -255,6 +255,14 @@ class Decoder(unittest.TestCase):
             want = b"".join(bytes(p.list[(sy + j) * 100 + sx + i]) for j in range(50) for i in range(60))
             self.assertEqual(self.part(images, x, y, 60, 50), want)
 
+    def test_remote_cursor_kept_in_server_images(self):
+        def encodings(remote):
+            raw = setup_messages(6, 6, show_remote_cursor=remote)
+            count = struct.unpack_from("!H", raw, 22)[0]
+            return struct.unpack_from(f"!{count}i", raw, 24)
+        self.assertIn(CURSOR, encodings(False))
+        self.assertEqual(encodings(True), tuple(e for e in encodings(False) if e != CURSOR))
+
     def test_cursor(self):
         pixels = b"".join(bytes((i, 2 * i, 3 * i, 0)) for i in range(20))
         shape = pixels + bytes((0b11110000, 0b10000000, 0b10101010, 0))
@@ -323,7 +331,7 @@ class Session(unittest.TestCase):
 
     def run_window(self, server, act, **options):
         """Open the window, wait for the picture, call act(window) in another thread, then close it."""
-        window, problems = VideoWindow(VideoOptions(101, server.port, "test1234", images=(6, 6), **options), 0, None), []
+        window, problems = VideoWindow(VideoOptions(102, server.port, "test1234", images=(6, 6), **options), 0, None), []
 
         def other():
             try:
@@ -349,7 +357,7 @@ class Session(unittest.TestCase):
 
     def test_picture_and_messages(self):
         def act(window):
-            self.assertEqual(pygame.display.get_caption()[0], "Display :101 Office - 480x270")
+            self.assertEqual(pygame.display.get_caption()[0], "Display :102 Office - 480x270")
             client = server.clients[0]
             self.assertEqual(client.encodings, [7, 16, 1, 0, -239, -223, -224, -250, -26])
             self.assertEqual((client.pixel_format.red_shift, client.pixel_format.blue_shift), (0, 16))
@@ -357,7 +365,7 @@ class Session(unittest.TestCase):
             want = b"".join(value.to_bytes(3, "big") for value in server._pixels)
             self.assertEqual(pygame.image.tobytes(window.rfb.images.surface, "RGB"), want)
             self.assertEqual(pygame.image.tobytes(window.screen, "RGB"), want)
-        with FakeVncServer(name="fake-101") as server:
+        with FakeVncServer(name="fake-102") as server:
             self.run_window(server, act, name="Office")
 
     def test_fit_shrinks_and_full_size_follows_the_mouse(self):

@@ -12,3 +12,7 @@ build/
 dist/
 *.spec
 !/linux/program.spec
+
+# Local interpreter and staged updates
+.venv/
+.vtm-update-*/
