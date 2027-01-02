@@ -231,6 +231,7 @@ class ThroughRustDesk(unittest.TestCase):
         self.until(lambda: not self.window.rustdesk_button.winfo_ismapped())
 
     def test_direct_connection_does_not_start_rustdesk(self):
+        self.window.route.use_rustdesk = False
         app.SERVER.ssh_port = self.server.port
         self.settings["host_keys"] = {app.host_id(): self.server.fingerprint}
         self.window.open_tunnel(102)

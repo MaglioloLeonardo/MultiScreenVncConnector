@@ -128,6 +128,9 @@ def run():
             for sig in (signal.SIGHUP, signal.SIGTERM):
                 signal.signal(sig, mpx.stop)
             ctypes.CDLL(None).prctl(15, ("vtm-wolf-" + display).encode(), 0, 0, 0)
+            if profile.get("ssh_video") is True:
+                # The relay performs mutual TLS locally. Keep key material here.
+                profile = {k: profile[k] for k in ("version", "app", "width", "height", "ssh_video")}
             print("VTM:profile " + json.dumps(profile, separators=(",", ":")), flush=True)
             mpx.serve(pointers, Clipboard())
         finally:

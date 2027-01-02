@@ -159,6 +159,7 @@ class Settings:
         "viewer_path": "",
         "profile": "slow",
         "transport": "auto",
+        "use_rustdesk": True,   # applies only when the connection has a RustDesk ID
         "screen_modes": {},     # compressed route overrides, keyed by manager display
         "view_only": False,
         "fullscreen": False,
@@ -764,6 +765,7 @@ class Route:
 
     def __init__(self, job: "system.ChildJob"):
         self.rustdesk = RustDesk(job)
+        self.use_rustdesk = False
         self.signing_in = False
         self._turn = threading.Lock()
         self._inside: set = set()               # tunnels now passing through RustDesk
@@ -861,14 +863,15 @@ class Route:
                     and ssh_answer("127.0.0.1", RUSTDESK_MANUAL_PORT, 10, lambda _: not stopped()) == "ssh":
                 log(f"using the tunnel already open in RustDesk on port {RUSTDESK_MANUAL_PORT}")
                 return "127.0.0.1", RUSTDESK_MANUAL_PORT
-            if time.monotonic() < self._direct_until:
-                return direct
-            if ssh_answer(*direct, self.DIRECT_TIMEOUT, lambda _: not stopped()) == "ssh":
-                self._direct_until = time.monotonic() + self.DIRECT_VALID
-                return direct
-            if stopped():
-                raise RouteError("stopped", "")
-            log("the server does not answer directly: going through RustDesk")
+            if not self.use_rustdesk:
+                if time.monotonic() < self._direct_until:
+                    return direct
+                if ssh_answer(*direct, self.DIRECT_TIMEOUT, lambda _: not stopped()) == "ssh":
+                    self._direct_until = time.monotonic() + self.DIRECT_VALID
+                    return direct
+                if stopped():
+                    raise RouteError("stopped", "")
+                log("the server does not answer directly: going through RustDesk")
         say("Going through RustDesk")
         if reused:
             try:
@@ -1375,7 +1378,8 @@ def run_video(options: dict) -> int:
         return 1
     failures = []
     transport = options.get("transport", "auto")
-    for backend in media.routes(transport, compressed):
+    rustdesk = options.get("rustdesk", False)
+    for backend in media.routes(transport, compressed, rustdesk):
         media.report(options, "try-" + backend)
         try:
             if backend == "udp":
@@ -1386,11 +1390,18 @@ def run_video(options: dict) -> int:
                 options["user"], tuple(options["users"]), None if compressed else profile.levels,
                 compressed or options["fit"], show_remote_cursor=options.get("show_remote_cursor", False),
                 independent_pointers=options.get("independent_pointers", False), icon=icon_parts(COLORS),
-                settings=options["settings"], media_host=SERVER.media_host or SERVER.host, backend=backend)
+                settings=options["settings"], media_host=SERVER.media_host or SERVER.host, backend=backend,
+                rustdesk=rustdesk)
+
+            def connected():
+                label = backend
+                if backend == "wolf" and getattr(window.stream, "relayed", False) is True:
+                    label = "wolf-rd" if rustdesk else "wolf-ssh"
+                media.report(options, label)
             window = VideoWindow(spec, options["vnc_port"],
                                  lambda script, user: RemoteCommand(options, script, user),
                                  lambda script, user: RemoteCommand(options, script, user, duplex=True),
-                                 connected=lambda: media.report(options, backend))
+                                 connected=connected)
             window.run()
             return 0
         except (VideoError, OSError) as exc:
@@ -1416,7 +1427,7 @@ COLORS = {
 VIDEO_MODES = {
     # Short row label, menu description, caption when the screen is closed.
     "auto": ("Auto", "Auto   ·   Wolf first, then VNC", "Wolf → VNC"),
-    "wolf": ("Wolf only", "Wolf only   ·   H.265 over UDP", "H.265 · UDP"),
+    "wolf": ("Wolf only", "Wolf only   ·   H.265 video", "H.265"),
     "udp": ("VNC · UDP", "VNC   ·   H.265 over UDP", "H.265 · UDP"),
     "legacy": ("VNC · SSH", "VNC   ·   H.265 over SSH", "H.265 · TCP"),
     "raw": ("Classic VNC", "Classic VNC   ·   No H.265", "RFB · SSH"),
@@ -1477,9 +1488,24 @@ def _button_styles(root, style, px):
     def surface(bg, edge, fill):
         key = bg, edge, fill
         if key not in root.surfaces:
-            root.surfaces[key] = paint(root, size, size, c[bg],
-                                       (c[edge], _rounded(0, 0, size, size, corner)),
-                                       (c[fill], _rounded(1, 1, size-1, size-1, corner-1)))
+            small = paint(root, size, size, c[bg],
+                          (c[edge], _rounded(0, 0, size, size, corner)),
+                          (c[fill], _rounded(1, 1, size-1, size-1, corner-1)))
+            # Tk tiles the centre and edges. A one-pixel tile would require
+            # thousands of draws per button for every frame of a resize.
+            border = corner + 1
+            width, height = px(96), px(24)
+            image = tk.PhotoImage(master=root, width=2*border+width, height=2*border+height)
+
+            def spans(length):
+                return ((0, border, 0, 1), (border, border+1, border, length),
+                        (border+1, size, border+length, 1))
+
+            for x1, x2, x, zx in spans(width):
+                for y1, y2, y, zy in spans(height):
+                    root.tk.call(str(image), "copy", str(small), "-from", x1, y1, x2, y2,
+                                 "-to", x, y, "-zoom", zx, zy)
+            root.surfaces[key] = image
         return root.surfaces[key]
 
     for kind, bg in (("Action", "bg"), ("Tunnel", "card"), ("Open", "card"), ("Choice", "bg")):
@@ -1495,7 +1521,7 @@ def _button_styles(root, style, px):
                              ("selected", surface(bg, "accent", "accent_off")),
                              ("focus", surface(bg, "text" if primary else "accent", fill)),
                              ("active", surface(bg, edge, hover)),
-                             border=corner+1, padding=0, sticky="nswe")
+                             border=corner+1, width=size, height=size, padding=0, sticky="nswe")
         style.layout(name, [(element, {"sticky": "nswe", "children": [
             ("Button.padding", {"sticky": "nswe", "children": [
                 ("Button.label", {"sticky": "nswe"})]})]})])
@@ -1606,11 +1632,11 @@ def duration(seconds: float) -> str:
     return f"for {minutes // 60} h {minutes % 60:02d} min"
 
 
-def _wrap_to_width(event):
-    """Wrap within the allocated column, even for an unbroken display name."""
-    width = max(event.width - 4, 48)
-    if str(event.widget.cget("wraplength")) != str(width):
-        event.widget.configure(wraplength=width)
+def _paint(widget, **options):
+    """Skip redundant Tcl calls and redraws on recurring status updates."""
+    if options != getattr(widget, "_last_paint", None):
+        widget.configure(**options)
+        widget._last_paint = options
 
 
 class Row:
@@ -1637,7 +1663,6 @@ class Row:
         self.viewers = ttk.Label(status, style="Column.TLabel", width=1, wraplength=px(220))
         for label in (self.name, self.port, self.text, self.viewers):
             label.pack(fill="x")
-            label.bind("<Configure>", _wrap_to_width)
 
         video = ttk.Frame(parent, style="Card.TFrame")
         video.grid(row=line, column=3, padx=px(8), **pad)
@@ -1666,11 +1691,11 @@ class Row:
         if sys.platform == "win32":     # elsewhere it would leave the menu open
             menu.grab_release()
 
-    def render(self) -> None:
+    def render(self) -> tuple:
         app, disp = self.app, self.disp
         name = app.settings["names"].get(str(disp), "")
-        self.name.configure(text=name or f"Display :{disp}")
-        self.port.configure(text=(f":{disp}  ·  " if name else "") + f"Port {port_for(disp)}")
+        _paint(self.name, text=name or f"Display :{disp}")
+        _paint(self.port, text=(f":{disp}  ·  " if name else "") + f"Port {port_for(disp)}")
 
         color, text, button, enabled, error = app.describe(disp)
         if app.viewers is None:
@@ -1678,21 +1703,22 @@ class Row:
         else:
             names = ", ".join(app.viewers[disp])
             viewers = f"Viewing · {names}" if names else "No viewers"
-        self.viewers.configure(text=viewers,
-                               foreground=COLORS["ok" if app.viewers and app.viewers[disp] else "muted"])
+        _paint(self.viewers, text=viewers,
+               foreground=COLORS["ok" if app.viewers and app.viewers[disp] else "muted"])
         mode = app.video_mode(disp)
         if self.mode.get() != mode:
             self.mode.set(mode)
         title, _, hint = VIDEO_MODES[mode]
-        self.video_button.configure(text=title)
+        _paint(self.video_button, text=title)
         route = app.media_label(disp)
-        self.route.configure(text=route or hint, foreground=COLORS["accent" if route else "muted"])
+        _paint(self.route, text=route or hint, foreground=COLORS["accent" if route else "muted"])
         if route:
             text = text.removesuffix(" Screen open, compressed.").removesuffix(" Screen open.")
-        self.dot.configure(image=app.dots[color])
+        _paint(self.dot, image=app.dots[color])
         tone = "error" if error else "text" if color == "idle" else color
-        self.text.configure(text=text, foreground=COLORS[tone])
-        self.tunnel.configure(text=button, state="normal" if enabled else "disabled")
+        _paint(self.text, text=text, foreground=COLORS[tone])
+        _paint(self.tunnel, text=button, state="normal" if enabled else "disabled")
+        return name, text, viewers
 
 
 class TunnelManagerApp:
@@ -1706,6 +1732,7 @@ class TunnelManagerApp:
         self.settings = settings or Settings()
         self.job = system.ChildJob()
         self.route = Route(self.job)
+        self.route.use_rustdesk = self.settings["use_rustdesk"]
         self.events: queue.Queue = queue.Queue()
         self.sessions: dict[int, Session] = {}
         self.status = {d: Status(CLOSED) for d in DISPLAYS}
@@ -1713,6 +1740,8 @@ class TunnelManagerApp:
         self.checking_viewers = self.viewers_failed = False
         self.viewer_thread = None
         self.refused_viewer_key = None
+        self.port_scan = None
+        self.port_generation = 0
         self.foreign: dict[int, int] = {}           # display -> PID of whoever holds its port
         self.screens: dict[int, Screen] = {}        # display -> its open window
         self.open_next: dict[int, Screen | None] = {}   # screens to open with the tunnel -> the one they replace
@@ -1746,12 +1775,16 @@ class TunnelManagerApp:
         self.scan_ports()
         self.render()
         self._restore_window()
-        master.bind("<Configure>", self._window_moved)
+        # A toplevel bind would also deliver every child Configure event to
+        # Python while resizing. Give the window itself a separate bind tag.
+        tag = "ManagerWindow"
+        master.bindtags((tag, *master.bindtags()))
+        master.bind_class(tag, "<Configure>", self._window_moved)
         master.protocol("WM_DELETE_WINDOW", self.quit)
         master.update()             # all drawn: on Linux the desktop may now ask to open its keyring
         self._find_server()
         self._repeat("pump", self.POLL_MS, self._pump)
-        self._repeat("tick", self.TICK_MS, self._rescan)
+        self._repeat("tick", self.TICK_MS, self._poll_ports)
         self._repeat("viewers", self.VIEWERS_MS, self._refresh_viewers)
         self._later("check_viewers", 1000, self._refresh_viewers)
         self._later("check_updates", 500, lambda: self.check_updates(manual=False))
@@ -1785,7 +1818,8 @@ class TunnelManagerApp:
         ttk.Label(title, image=self.brand).pack(side="left", padx=(0, px(8)))
         ttk.Label(title, text=APP_NAME, style="Title.TLabel").pack(side="left")
         ttk.Label(title, text=f"v{updater.VERSION}", style="Version.TLabel").pack(side="left", padx=px(10))
-        account = ttk.Frame(head)
+        account = self.account = ttk.Frame(head)
+        account.rowconfigure(0, minsize=px(28))
         account.grid(row=1, column=0, columnspan=4, sticky="ew", pady=(px(4), 0))
         account.columnconfigure(2, weight=1)
         ttk.Label(account, text="User", style="Muted.TLabel").grid(row=0, column=0, padx=(0, px(6)))
@@ -1796,8 +1830,12 @@ class TunnelManagerApp:
         self.user_var = tk.StringVar(self.master)
         self.address = ttk.Label(account, style="Muted.TLabel", width=1, wraplength=px(460))
         self.address.grid(row=0, column=2, sticky="ew", padx=(px(6), 0))
-        self.address.bind("<Configure>", _wrap_to_width)
-        self.update_button = ttk.Button(head, text="Update…", style="Action.TButton", command=self.check_updates)
+        self.rustdesk_var = tk.BooleanVar(value=self.route.use_rustdesk)
+        self.rustdesk_option = ttk.Checkbutton(account, text="Use RustDesk", variable=self.rustdesk_var,
+                                               command=self._rustdesk_changed)
+        self.rustdesk_option.grid(row=0, column=3, padx=(px(8), 0))
+        self.rustdesk_available = None
+        self.update_button = ttk.Button(head, text="Update…", width=14, style="Action.TButton", command=self.check_updates)
         self.update_button.grid(row=0, column=1, sticky="ns", padx=(px(8), 0))
         self.rustdesk_button = ttk.Button(head, width=14, style="Action.TButton", command=self.toggle_rustdesk)
         self.rustdesk_button.grid(row=0, column=2, sticky="ns", padx=(px(8), 0))
@@ -1805,16 +1843,19 @@ class TunnelManagerApp:
                                           command=self.open_setup)
         self.programs_button.grid(row=0, column=3, sticky="ns", padx=(px(8), 0))
 
-        self.update_panel = ttk.Frame(head, style="Card.TFrame", padding=(px(12), px(8)))
-        self.update_panel.grid(row=2, column=0, columnspan=4, sticky="ew", pady=(px(10), 0))
+        # Place progress over the account strip. No row gets inserted or
+        # removed, even if a download starts during a resize.
+        self.last_progress = None
+        self.update_panel = ttk.Frame(account, style="Card.TFrame", padding=(px(8), 0))
         self.update_panel.columnconfigure(0, weight=1)
-        self.update_status = ttk.Label(self.update_panel, style="Card.TLabel")
-        self.update_status.grid(row=0, column=0, sticky="w")
-        self.update_bar = ttk.Progressbar(self.update_panel, mode="determinate")
-        self.update_bar.grid(row=1, column=0, sticky="ew", pady=(px(5), 0))
-        self.cancel_button = ttk.Button(self.update_panel, text="Cancel", command=self.cancel_update)
-        self.cancel_button.grid(row=0, column=1, rowspan=2, padx=(px(14), 0))
-        self.update_panel.grid_remove()
+        self.update_panel.rowconfigure(0, weight=1)
+        self.update_status = ttk.Label(self.update_panel, style="Card.TLabel", width=1)
+        self.update_status.grid(row=0, column=0, sticky="ew")
+        self.update_bar = ttk.Progressbar(self.update_panel, mode="determinate", length=px(180))
+        self.update_bar.grid(row=0, column=1, padx=px(14))
+        self.cancel_button = ttk.Button(self.update_panel, text="Cancel", padding=(px(10), 0),
+                                        command=self.cancel_update)
+        self.cancel_button.grid(row=0, column=2, sticky="ns", pady=px(2))
 
         actions = ttk.Frame(outer)
         actions.grid(row=1, column=0, sticky="ew", pady=(0, px(8)))
@@ -1850,7 +1891,6 @@ class TunnelManagerApp:
         transport.columnconfigure(1, weight=1)
         self.transport_note = ttk.Label(transport, style="Muted.TLabel", width=1, wraplength=px(270))
         self.transport_note.grid(row=1, column=1, sticky="ew", padx=(px(12), 0))
-        self.transport_note.bind("<Configure>", _wrap_to_width)
 
         chosen = self.settings["profile"]
         self.speed_var = tk.StringVar(value=chosen if chosen in PROFILES else "slow")
@@ -1921,6 +1961,9 @@ class TunnelManagerApp:
         outer.rowconfigure(5, weight=1)
 
         self.shown = None
+        self.wrap_width = None
+        self.measure_pending = False
+        self.rustdesk_visible = None
 
     def _display_table(self, outer):
         """Only the display list scrolls. Its toolbar and viewer controls remain in reach."""
@@ -1956,22 +1999,33 @@ class TunnelManagerApp:
         # Scrollbars live inside a fixed viewport. Changing their visibility
         # must not resize the top-level window or trigger a new layout cycle.
         layout = None
+        queued = False
+        vx, hy = vertical.winfo_reqwidth(), horizontal.winfo_reqheight()
 
-        def resize(_=None):
-            nonlocal layout
+        def request_resize(_):
+            nonlocal queued
+            if not queued:
+                queued = True
+                self.master.after_idle(resize)
+
+        def resize():
+            nonlocal layout, queued
+            queued = False
             w, h = border.winfo_width() - 2, border.winfo_height() - 2
             if min(w, h) <= 1:
                 return
             rw, rh = card.winfo_reqwidth(), card.winfo_reqheight()
-            vx, hy = vertical.winfo_reqwidth(), horizontal.winfo_reqheight()
             show_v, show_h = rh > h, rw > w
             show_v = show_v or (show_h and rh > h - hy)
             width, height = max(w, rw), max(h - hy * show_h, rh)
             if layout == (width, height, show_v, show_h):
                 return
+            unchanged_bars = layout and layout[2:] == (show_v, show_h)
             layout = (width, height, show_v, show_h)
             canvas.itemconfigure(inside, width=width, height=height)
             canvas.configure(scrollregion=(0, 0, width, height))
+            if unchanged_bars:
+                return
             if show_v:
                 vertical.place(relx=1, x=-1, y=1, relheight=1, height=-2-hy*show_h, anchor="ne")
             else:
@@ -2002,11 +2056,41 @@ class TunnelManagerApp:
                     canvas.yview_moveto((canvas.canvasy(0) + dy) / card.winfo_height())
 
         self._resize_table = resize
-        border.bind("<Configure>", resize)
-        card.bind("<Configure>", resize)
+        border.bind("<Configure>", request_resize)
         for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
             self.master.bind(sequence, scroll, add="+")
         self.master.bind("<FocusIn>", reveal, add="+")
+
+    def _measure_after_layout(self):
+        # Let Tk finish allocating the labels before consulting their requested
+        # heights. Many status changes can share one measurement.
+        if self.measure_pending:
+            return
+        self.measure_pending = True
+
+        def measure():
+            self.measure_pending = False
+            if self.table.winfo_reqheight() != self.measured_height:
+                self._fit()
+            else:
+                self._resize_table()
+
+        self.timers["measure"] = self.master.after(40, measure)
+
+    def _wrap_columns(self):
+        # Text wrapping can change row height. Do this once the drag settles,
+        # instead of binding a separate Python callback to every moving label.
+        labels = [self.address, self.transport_note]
+        for row in self.rows.values():
+            labels.extend((row.name, row.port, row.text, row.viewers))
+        changed = False
+        for widget in labels:
+            width = max(widget.winfo_width() - 4, 48)
+            if str(widget.cget("wraplength")) != str(width):
+                widget.configure(wraplength=width)
+                changed = True
+        if changed:
+            self._measure_after_layout()
 
     def _fit(self) -> None:
         """Fit the list to its content, leaving room for the log on short monitors."""
@@ -2021,7 +2105,8 @@ class TunnelManagerApp:
         if self.log_open:
             fixed -= self.log_frame.winfo_reqheight() - self.px(140)
         available = max(self.px(100), self.master.winfo_screenheight() - self.px(84) - fixed)
-        height = min(available, self.table.winfo_reqheight())
+        self.measured_height = self.table.winfo_reqheight()
+        height = min(available, self.measured_height)
         width = min(max(self.table_width, self.table.winfo_reqwidth()),
                     self.master.winfo_screenwidth() - self.px(56))
         border.configure(width=width+2, height=height+2)
@@ -2043,8 +2128,10 @@ class TunnelManagerApp:
 
     # ── place of the window ──
     def _window_moved(self, event) -> None:
-        if event.widget is self.master:
-            self._later("window", 800, self._save_window)
+        if event.width != self.wrap_width:
+            self.wrap_width = event.width
+            self._later("wrap", 95, self._wrap_columns)
+        self._later("window", 800, self._save_window)
 
     def _save_window(self) -> None:
         master, saved = self.master, {**self.settings["window"], "log": self.log_open}
@@ -2206,6 +2293,14 @@ class TunnelManagerApp:
             row=8, column=2, sticky="e")
         make_modal(dialog)
 
+    def _rustdesk_changed(self) -> None:
+        value = self.rustdesk_var.get()
+        self.route.use_rustdesk = value
+        self._save("use_rustdesk", value)
+        self.route.forget()
+        self._reconnect()
+        self.render()
+
     def _auto_reconnect_changed(self) -> None:
         self._save("auto_reconnect", self.auto_var.get())
         if not self.auto_var.get():
@@ -2288,15 +2383,16 @@ class TunnelManagerApp:
         selected = next(iter(modes)) if len(modes) == 1 else ""
         if selected != self.all_mode.get():
             self.all_mode.set(selected)
-        note = {"auto": "Auto tries Wolf, then VNC over UDP.",
+        fallback = "SSH" if SERVER.rustdesk_id and self.route.use_rustdesk else "UDP"
+        note = {"auto": f"Auto tries Wolf, then VNC over {fallback}.",
                 "wolf": "Wolf only, without VNC fallback.",
                 "udp": "VNC with H.265 video over UDP.",
                 "legacy": "VNC with H.265 video over SSH.",
                 "raw": "Classic VNC without H.265.",
                 "": "Video modes vary by display."}
-        self.transport_note.configure(text=note[selected])
+        _paint(self.transport_note, text=note[selected])
         rate = PROFILES[self.speed_var.get()].mbit
-        self.speed_note.configure(text="" if selected == "raw" else f"H.265 · up to {rate} Mbit/s")
+        _paint(self.speed_note, text="" if selected == "raw" else f"H.265 · up to {rate} Mbit/s")
 
     def media_label(self, disp: int) -> str:
         screen = self._screen(disp)
@@ -2343,8 +2439,6 @@ class TunnelManagerApp:
                 self.use_server(Server.read(CONNECTION_FILE))
             except ValueError as exc:
                 self.log(f"{CONNECTION_FILE.name}: {exc}")
-        if not SERVER.host:
-            self.address.configure(text="The server's data is missing: see Required programs.")
         self.render()
 
     def use_server(self, found: Server) -> None:
@@ -2478,13 +2572,17 @@ class TunnelManagerApp:
         job = updater.UpdateJob(update)
         self.updating = job
         self.update_button.configure(text="Downloading…" if update else "Checking…", state="disabled")
-        if manual:
-            self.update_panel.grid()
-            self._fit()
         threading.Thread(target=job.run, daemon=True, name="github-update").start()
         self._poll_update(job, manual)
 
     def _show_progress(self, text, received=0, total=0):
+        progress = (text, received, total)
+        if progress == self.last_progress:
+            return
+        if self.last_progress is None:
+            self.update_panel.place(x=0, y=0, relwidth=1, relheight=1)
+            self.update_panel.lift()
+        self.last_progress = progress
         bar = self.update_bar
         if total:
             if str(bar["mode"]) != "determinate":
@@ -2497,15 +2595,15 @@ class TunnelManagerApp:
                 text += f"  {received / 1e6:.1f} MB"
             if str(bar["mode"]) != "indeterminate":
                 bar.configure(mode="indeterminate", maximum=100, value=0)
-                bar.start(16)
+                bar.start(80)
         self.update_status.configure(text=text)
 
     def _hide_progress(self):
-        self.update_bar.stop()
-        self.update_bar.configure(mode="determinate", value=0, maximum=100)
-        if self.update_panel.winfo_manager():
-            self.update_panel.grid_remove()
-            self._fit()
+        if self.last_progress is not None:
+            self.last_progress = None
+            self.update_bar.stop()
+            self.update_bar.configure(mode="determinate", value=0, maximum=100)
+            self.update_panel.place_forget()
 
     def cancel_update(self):
         if self.updating:
@@ -2529,8 +2627,6 @@ class TunnelManagerApp:
                 return
             if job.status[0] != "Close the other dialog to continue.":
                 job.report("Close the other dialog to continue.", timeout=60)
-                self.update_panel.grid()
-                self._fit()
             if job.timed_out():
                 self.cancel_update()
                 self.update_button.configure(text="Update · Retry…")
@@ -2618,6 +2714,9 @@ class TunnelManagerApp:
             return
         # Do not open a new RustDesk session just to poll. An existing tunnel already
         # knows the right SSH endpoint, including a manual RustDesk forward.
+        if not active and SERVER.rustdesk_id and self.route.use_rustdesk:
+            self.viewers = None
+            return
         endpoint = active.endpoint if active else (SERVER.host, SERVER.ssh_port)
         plink = active.plink if active else find_tool(PLINK, self.settings)
         if not plink:
@@ -2713,34 +2812,45 @@ class TunnelManagerApp:
         return "idle", "Tunnel closed.", "Open tunnel", True, False
 
     def render(self) -> None:
-        for row in self.rows.values():
-            row.render()
+        rows = tuple(row.render() for row in self.rows.values())
+        if self.rustdesk_available != bool(SERVER.rustdesk_id):
+            self.rustdesk_available = bool(SERVER.rustdesk_id)
+            if self.rustdesk_available:
+                self.rustdesk_option.grid()
+            else:
+                self.rustdesk_option.grid_remove()
         self._video_summary()
         count = sum(self.status[d].state == OPEN for d in DISPLAYS)
-        self.tunnel_count.configure(text=f"{count} of {len(DISPLAYS)} tunnels open",
-                                    foreground=COLORS["ok" if count else "muted"])
+        _paint(self.tunnel_count, text=f"{count} of {len(DISPLAYS)} tunnels open",
+               foreground=COLORS["ok" if count else "muted"])
         rustdesk = self.route.rustdesk
         through = bool(rustdesk.proc or rustdesk.signing)
-        self.user_button.configure(text=self.settings.user() or "Choose…")
-        if SERVER.host:
-            self.address.configure(text=f"on {SERVER.host}, port {SERVER.ssh_port}"
-                                        + (", through RustDesk" if through else ""))
+        user = self.settings.user() or "Choose…"
+        _paint(self.user_button, text=user)
+        address = (f"on {SERVER.host}, port {SERVER.ssh_port}" + (", through RustDesk" if through else "")
+                   if SERVER.host else "Choose a connection file in Required programs.")
+        _paint(self.address, text=address)
         if through:
             hide = rustdesk.can_hide() and not self.route.signing_in
-            self.rustdesk_button.configure(text="Hide RustDesk" if hide else "Show RustDesk")
-            self.rustdesk_button.grid()
-        else:
-            self.rustdesk_button.grid_remove()
+            _paint(self.rustdesk_button, text="Hide RustDesk" if hide else "Show RustDesk")
+        if through != self.rustdesk_visible:
+            self.rustdesk_visible = through
+            if through:
+                self.rustdesk_button.grid()
+            else:
+                self.rustdesk_button.grid_remove()
         active = any(self.is_active(d) for d in DISPLAYS)
         startable = any(not self.is_active(d) and d not in self.foreign for d in DISPLAYS)
-        self.start_all_button.configure(state="normal" if startable else "disabled")
-        self.stop_all_button.configure(state="normal" if active or self.start_queue else "disabled")
-        shown = [(row.name.cget("text"), row.text.cget("text"), row.viewers.cget("text"),
-                  row.route.cget("text")) for row in self.rows.values()]
-        shown.append((self.user_button.cget("text"), self.address.cget("text"), through))
-        if shown != self.shown:
-            self.shown = shown
+        _paint(self.start_all_button, state="normal" if startable else "disabled")
+        _paint(self.stop_all_button, state="normal" if active or self.start_queue else "disabled")
+        shown = rows, user, address, through
+        if self.shown is None:
             self._fit()
+        elif shown != self.shown:
+            if self.shown[1:] != shown[1:]:
+                self._later("wrap", 95, self._wrap_columns)
+            self._measure_after_layout()
+        self.shown = shown
 
     # ── tunnels ──
     def toggle_tunnel(self, disp: int) -> None:
@@ -2835,8 +2945,29 @@ class TunnelManagerApp:
                                      parent=self.master)
             self.timers["rescan"] = self.master.after(300, self._rescan)
 
+    def _poll_ports(self) -> None:
+        # Linux may need to enumerate /proc/*/fd. Never do the periodic scan
+        # on Tk's event thread or let a stale scan overwrite a button action.
+        if self.port_scan and self.port_scan.is_alive():
+            return
+        generation = self.port_generation
+        ports = [port_for(disp) for disp in DISPLAYS]
+
+        def worker():
+            try:
+                result = system.listening_ports(ports)
+            except OSError:
+                result = None
+            self._post(None, "ports", (generation, result))
+
+        self.port_scan = threading.Thread(target=worker, daemon=True, name="listening-ports")
+        self.port_scan.start()
+
     def _rescan(self) -> None:
         self.scan_ports()
+        self._after_port_scan()
+
+    def _after_port_scan(self) -> None:
         if not self.login_waiting and not self.key_waiting and self.events.empty() \
                 and not any(s.alive() for s in self.sessions.values()):
             self.route.close_if_idle()
@@ -2844,7 +2975,10 @@ class TunnelManagerApp:
 
     def scan_ports(self) -> None:
         """Look for whoever holds the ports of the displays that were not opened from here."""
-        busy = system.listening_ports([port_for(disp) for disp in DISPLAYS])
+        self.port_generation += 1
+        self._apply_ports(system.listening_ports([port_for(disp) for disp in DISPLAYS]))
+
+    def _apply_ports(self, busy) -> None:
         self.foreign = {}
         for disp in DISPLAYS:
             pid = busy.get(port_for(disp))
@@ -2939,6 +3073,9 @@ class TunnelManagerApp:
                         self._need_own_tunnel()
                         return
                     host, port = self.sessions[disp].endpoint
+                    options["rustdesk"] = bool(SERVER.rustdesk_id and host == "127.0.0.1" and
+                                               (settings["use_rustdesk"] or port == RUSTDESK_MANUAL_PORT
+                                                or (host, port) != (SERVER.host, SERVER.ssh_port)))
                     options.update(plink=self.sessions[disp].plink, host=host, port=port,
                                    host_key=settings["host_keys"].get(host_id(), ""))
                 proc = subprocess.Popen(video_command(options), **system.POPEN, **system.own_copy())
@@ -2992,7 +3129,13 @@ class TunnelManagerApp:
         try:
             while True:
                 session, kind, value = self.events.get_nowait()
-                if kind == "viewers":
+                if kind == "ports":
+                    generation, busy = value
+                    if generation == self.port_generation:
+                        if busy is not None:
+                            self._apply_ports(busy)
+                        self._after_port_scan()
+                elif kind == "viewers":
                     self._viewers_ready(*value)
                 elif kind == "login":
                     self.master.after_idle(self._sign_in_ended, *value)

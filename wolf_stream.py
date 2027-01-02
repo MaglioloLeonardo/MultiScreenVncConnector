@@ -8,19 +8,16 @@ import socket
 import os
 import queue
 import re
-import secrets
-import ssl
 import struct
 import subprocess
 import sys
 import tempfile
 import threading
 from pathlib import Path
-from urllib.parse import urlencode
-from xml.etree import ElementTree
 
 import updater
 from wolf_control import WolfControl
+from wolf_session import GameStream
 
 if sys.platform == "win32":
     import system_windows as system
@@ -30,7 +27,6 @@ else:
 PROGRAM = "vtm-moonlight" + system.EXE
 NATIVE = Path(__file__).resolve().parent / "native" / "dist" / PROGRAM
 FRAME_LIMIT = 32 * 1024 * 1024
-FPS = 60
 
 
 PRIVATE = tuple(ipaddress.ip_network(net) for net in
@@ -93,96 +89,6 @@ def receiver():
         raise OSError("The verified Moonlight receiver is unavailable") from None
 
 
-def credentials(profile):
-    # Trust only the Wolf certificate delivered through pinned SSH. The
-    # network address may be a VPN alias absent from the certificate.
-    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-    ctx.check_hostname = False
-    ctx.load_verify_locations(cadata=profile["server_cert"])
-    with tempfile.TemporaryDirectory(prefix="vtm-tls-") as work:
-        cert = Path(work) / "identity.pem"
-        with open(cert, "x", encoding="ascii", opener=lambda path, flags: os.open(path, flags, 0o600)) as f:
-            f.write(profile["cert"] + "\n" + profile["key"] + "\n")
-        ctx.load_cert_chain(cert, password=lambda: "")
-    return ctx, ssl.PEM_cert_to_DER_cert(profile["server_cert"])
-
-
-class GameStream:
-    def __init__(self, profile, host, disp):
-        if not isinstance(profile, dict) or profile.get("version") != 1 or profile.get("app") != f"VTM {disp}":
-            raise OSError("The Wolf profile does not match this display")
-        self.host = host
-        self.title = profile["app"]
-        self.port = int(profile["port"])
-        self.width, self.height = int(profile["width"]), int(profile["height"])
-        if not 0 < self.port <= 65535 or not all(64 <= v <= 8192 and v % 2 == 0
-                                               for v in (self.width, self.height)):
-            raise OSError("Invalid Wolf port or display dimensions")
-        self.ctx, self.pin = credentials(profile)
-        self.client = hashlib.sha256(profile["cert"].encode()).hexdigest()[:16]
-        self.started = False
-
-    def request(self, action, **params):
-        conn = http.client.HTTPSConnection(self.host, self.port, context=self.ctx,
-                                           timeout=1 if action == "cancel" else 3)
-        try:
-            conn.connect()
-            if conn.sock.getpeercert(binary_form=True) != self.pin:
-                raise OSError("The Wolf host certificate has changed")
-            query = urlencode(dict(uniqueid=self.client, uuid=secrets.token_hex(16), **params))
-            conn.request("GET", "/" + action + "?" + query, headers={"Connection": "close"})
-            resp = conn.getresponse()
-            body = resp.read(262145)
-            if resp.status != 200 or len(body) > 262144 or b"<!" in body:
-                raise OSError("Wolf refused the session request")
-            root = ElementTree.fromstring(body)
-            if root.tag != "root" or root.get("status_code") != "200":
-                raise OSError("Wolf did not authorize this display")
-            return root
-        finally:
-            conn.close()
-
-    def launch(self, mbit):
-        info = self.request("serverinfo")
-        flags = int(info.findtext("ServerCodecModeSupport", "0"))
-        if not flags & 256:
-            raise OSError("Wolf has no H.265 encoder")
-        apps = self.request("applist")
-        ids = [app.findtext("ID", "") for app in apps.findall("App") if app.findtext("AppTitle") == self.title]
-        if len(ids) != 1 or not ids[0].isdigit():
-            raise OSError("The Wolf app for this display is missing or ambiguous")
-        current = info.findtext("currentgame", "0")
-        if current not in ("0", ids[0]):
-            raise OSError("The Wolf profile is already running another app")
-        key, key_id = secrets.token_hex(16), str(secrets.randbits(31))
-        mode = f"{self.width}x{self.height}x{FPS}"
-        reply = self.request("launch", appid=ids[0], mode=mode, rikey=key, rikeyid=key_id,
-                             additionalStates=1, sops=1, surroundAudioInfo=196610,
-                             localAudioPlayMode=0, remoteControllersBitmap=0, gcmap=0, corever=1)
-        if reply.findtext("gamesession") != "1" and reply.findtext("resume") != "1":
-            raise OSError("Wolf could not launch the desktop")
-        self.started = True
-        url = reply.findtext("sessionUrl0", "")
-        if not re.fullmatch(r"rtsp://[a-zA-Z0-9.\[\]:-]+:\d{1,5}/?", url):
-            raise OSError("Invalid Wolf RTSP session")
-        # Wolf uses a synthetic address in sessionUrl0 to identify clients
-        # behind the same NAT. Only the actual host is used to connect.
-        items = ["VTM1", self.host, info.findtext("appversion", ""), info.findtext("GfeVersion", ""),
-                 url, str(flags), str(self.width), str(self.height), str(FPS), str(mbit * 1000), key, key_id]
-        if any(len(s) > 255 or not s.isascii() or not all(32 <= ord(ch) < 127 for ch in s) for s in items):
-            raise OSError("Invalid Wolf session metadata")
-        return ("\n".join(items) + "\n").encode("ascii")
-
-    def close(self):
-        if self.started:
-            self.started = False
-            try:
-                self.request("cancel")
-            except (OSError, http.client.HTTPException, ElementTree.ParseError, ValueError):
-                pass
-
-
 class WolfStream:
     """One receiver per viewer, with a single-slot decoded frame queue."""
     encoder = "Moonlight"
@@ -190,8 +96,6 @@ class WolfStream:
     def __init__(self, session, exe, mbit):
         self.session = session
         self.process = None
-        self.bytes = 0
-        self.frames = queue.Queue(maxsize=1)
         self.job = system.ChildJob()
         try:
             start = session.launch(mbit)
@@ -201,10 +105,15 @@ class WolfStream:
             self.job.add(proc)
             proc.stdin.write(start)
             proc.stdin.flush()
-            threading.Thread(target=self._decode, daemon=True).start()
+            self._start_decoder()
         except BaseException:
             self.close()
             raise
+
+    def _start_decoder(self):
+        self.bytes = 0
+        self.frames = queue.Queue(maxsize=1)
+        threading.Thread(target=self._decode, args=(self.process,), daemon=True).start()
 
     def _offer(self, frame):
         try:
@@ -213,9 +122,8 @@ class WolfStream:
             pass
         self.frames.put_nowait(frame)
 
-    def _decode(self):
+    def _decode(self, proc):
         import av
-        proc = self.process
         try:
             codec = av.CodecContext.create("hevc", "r")
             codec.thread_type = "SLICE"
@@ -268,17 +176,54 @@ class WolfStream:
         self.session.close()
 
 
+class RelayedWolfStream(WolfStream):
+    """Moonlight runs on the display host. Plink carries its framed HEVC output."""
+    encoder = "Moonlight · SSH"
+    relayed = True
+
+    def __init__(self, options, start_remote):
+        if options.disp not in range(102, 106) or not 1 <= int(options.mbit) <= 100:
+            raise OSError("Invalid Wolf relay options")
+        command = f"exec python3 -I -u /etc/vtm-wolf/relay.py {int(options.disp)} {int(options.mbit)}"
+        self.process = remote = start_remote(command, options.user)
+        try:
+            def drain():
+                for _ in remote.messages():
+                    pass
+
+            threading.Thread(target=drain, daemon=True).start()
+            self._start_decoder()
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self):
+        remote, self.process = self.process, None
+        if remote:
+            remote.close()
+
+
 def open_wolf(options, host, start_remote, post):
     control = WolfControl(options, start_remote, post)
     stream = None
     try:
         profile = control.connect()
-        session = GameStream(profile, direct_host(host), options.disp)
+        if profile.get("ssh_video") is True:
+            if profile.get("version") != 1 or profile.get("app") != f"VTM {options.disp}":
+                raise OSError("The Wolf relay profile does not match the display")
+            control.width, control.height = int(profile["width"]), int(profile["height"])
+            if not all(64 <= v <= 8192 and v % 2 == 0 for v in (control.width, control.height)):
+                raise OSError("Invalid Wolf relay dimensions")
+            stream = RelayedWolfStream(options, start_remote)
+        else:
+            if options.rustdesk:
+                raise OSError("Run server/setup-desktop.sh --rustdesk on the server to carry Wolf through RustDesk.")
+            session = GameStream(profile, direct_host(host), options.disp)
+            control.width, control.height = session.width, session.height
+            stream = WolfStream(session, receiver(), options.mbit)
         del profile
-        control.width, control.height = session.width, session.height
-        stream = WolfStream(session, receiver(), options.mbit)
         frame = stream.read_frame(timeout=10)
-        if not control.ready or (frame.width, frame.height) != (session.width, session.height):
+        if not control.ready or (frame.width, frame.height) != (control.width, control.height):
             raise OSError("The Wolf session does not match the display")
         return control, stream, frame
     except Exception as exc:

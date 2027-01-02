@@ -88,6 +88,24 @@ class Routes(unittest.TestCase):
                 if not result:
                     self.assertEqual(media.status(self.path, 102, "test-id"), media.LABELS[expected[-1]])
 
+    def test_rustdesk_auto_uses_only_the_ssh_route(self):
+        self.assertEqual(media.routes("auto", True, True), ("wolf", "legacy"))
+        self.assertEqual(media.routes("wolf", True, True), ("wolf",))
+        self.assertEqual(media.routes("auto", False, True), ("raw",))
+        spec = video_window.VideoOptions(103, 6003, "", user="tester", backend="wolf", rustdesk=True)
+        with mock.patch.object(wolf, "WolfControl") as control, mock.patch.object(wolf, "direct_host") as direct:
+            control.return_value.connect.return_value = {"app": "VTM 103", "version": 1}
+            with self.assertRaisesRegex(OSError, "--rustdesk"):
+                wolf.open_wolf(spec, "invalid.example", None, None)
+            direct.assert_not_called()
+            control.return_value.connect.return_value = {"app": "VTM 103", "version": 1, "ssh_video": True,
+                                                         "width": 800, "height": 600}
+            with mock.patch.object(wolf, "RelayedWolfStream") as stream:
+                stream.return_value.read_frame.return_value = mock.Mock(width=800, height=600)
+                _, opened, _ = wolf.open_wolf(spec, "invalid.example", None, None)
+                self.assertIs(opened, stream.return_value)
+                direct.assert_not_called()
+
     def test_raw_without_tightvnc_uses_internal(self):
         win = app.TunnelManagerApp.__new__(app.TunnelManagerApp)
         win.settings = app.Settings(self.path)

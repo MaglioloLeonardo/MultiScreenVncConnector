@@ -2,6 +2,7 @@
 import argparse
 import datetime as dt
 import fcntl
+import hashlib
 import http.client
 import ipaddress
 import json
@@ -51,6 +52,11 @@ def dimensions(width, height):
 
 def options(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--resume", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--rustdesk", action="store_true",
+                        help="keep Wolf on loopback and send the encoded frames over the RustDesk SSH tunnel")
+    parser.add_argument("--autostart", action="store_true",
+                        help="systemd waits for all four existing X11 desktops and renews access at boot")
     parser.add_argument("--check", action="store_true", help="check the installed gateway")
     parser.add_argument("--plan", action="store_true", help="verify X11 sockets and cookie records without installing")
     parser.add_argument("--all-displays", metavar="XAUTHORITY",
@@ -63,11 +69,15 @@ def options(argv=None):
     parser.add_argument("--gpu", choices=["vaapi", "nvidia"], help="expose the first DRM render node to Wolf")
     parser.add_argument("--rotate", action="store_true", help="replace all Wolf TLS identities")
     args = parser.parse_args(argv)
-    if args.check:
-        if any(value for key, value in vars(args).items() if key != "check"):
-            parser.error("--check takes no other options")
+    if args.check or args.resume:
+        if sum(bool(value) for value in vars(args).values()) != 1:
+            parser.error("--check and --resume take no other options")
         return args
+    if args.autostart and not args.all_displays:
+        parser.error("--autostart requires --all-displays and the desktop owner as the first --user")
     args.bind = args.bind or "127.0.0.1"
+    if args.rustdesk and args.bind != "127.0.0.1":
+        parser.error("--rustdesk requires a loopback-only Wolf server. Omit --bind.")
     if args.all_displays is not None:
         if args.display or args.xvfb:
             parser.error("--all-displays cannot be combined with --display or --xvfb")
@@ -144,9 +154,14 @@ def authority(number, cookie, container=False):
     return struct.pack(">H", family) + b"".join(struct.pack(">H", len(v)) + v for v in fields)
 
 
-def read_cookie(number, path):
+def read_cookie(number, path, owner=None):
+    kwargs = {}
+    if owner is not None:
+        # Never read a user-controlled file as root on boot.
+        account = pwd.getpwuid(owner)
+        kwargs.update(user=owner, group=account.pw_gid, extra_groups=[], cwd="/")
     result = subprocess.run(["xauth", "-i", "-f", path, "nlist", ":" + number],
-                            capture_output=True, check=True, text=True, timeout=5)
+                            capture_output=True, check=True, text=True, timeout=5, **kwargs)
     for line in result.stdout.splitlines():
         # xauth's numeric output is a hex dump of one length-prefixed Xauth record.
         data = bytes.fromhex(line)
@@ -246,8 +261,11 @@ def configuration(host_id, clients, displays):
     return "\n".join(lines) + "\n\n" + (HERE / "stream.toml").read_text()
 
 
-def compose(address, gpu, snap=False):
+def compose(address, gpu, snap=False, autostart=False):
     template = (HERE / "compose.yaml").read_text().replace("127.0.0.1:", address + ":")
+    if autostart:
+        # Docker must not revive the old X11 credentials before the readiness check.
+        template = template.replace("restart: unless-stopped", "restart: on-failure")
     if snap:
         template = template.replace("/etc/vtm-wolf/cfg:", f"{SNAP}/cfg:")
         template = template.replace("/tmp/.X11-unix:", f"{SNAP}/x11:", 1)
@@ -292,10 +310,16 @@ def build(stage, args, cookies, sizes, previous):
             profile = dict(version=1, app="VTM " + number, x11=int(args.x11[number]),
                            port=PORT, width=width, height=height,
                            cert=cert, key=key, server_cert=server_cert)
+            if args.rustdesk:
+                profile["ssh_video"] = True
             write(folder / filename, json.dumps(profile) + "\n", uid)
     write(cfg / "config.toml", configuration(host_id, clients, args.x11))
-    write(stage / "compose.yaml", compose(args.bind, args.gpu, args.docker_snap))
+    write(stage / "compose.yaml", compose(args.bind, args.gpu, args.docker_snap, args.autostart))
     state = dict(id=host_id, bind=args.bind, logins=args.logins, sizes=sizes, x11=args.x11)
+    if args.rustdesk:
+        state["ssh_video"] = True
+    if args.autostart:
+        state["boot"] = dict(authority=args.all_displays, gpu=args.gpu, owner=args.user[0])
     if args.docker_snap:
         state["snap"] = True
     write(stage / "state.json", json.dumps(state))
@@ -479,6 +503,144 @@ def plan(args):
     print("Plan only. Installation also tests access, video, input extensions and each login.")
 
 
+BOOT_UNIT = "vtm-wolf-desktops.service"
+
+
+def boot_unit(snap):
+    engine = "snap.docker.dockerd.service" if snap else "docker.service"
+    return f"""[Unit]
+Description=Wolf for the four VTM desktops
+Wants=network-online.target {engine}
+After=network-online.target {engine} vnc-multidisplay.service
+After=vnc@2.service vnc@3.service vnc@4.service vnc@5.service
+PartOf={engine}
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+UMask=0077
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin
+ExecStart=/usr/bin/python3 -I -u {ROOT}/boot/provision.py --resume
+TimeoutStartSec=5min
+Restart=on-failure
+RestartSec=10s
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+
+def enable_boot(snap):
+    # The service never executes a program from a user-writable directory.
+    boot = ROOT / "boot"
+    boot.mkdir(mode=0o700, exist_ok=True)
+    if boot.is_symlink() or boot.stat().st_uid or boot.stat().st_mode & 0o077:
+        raise ValueError(f"{boot} must be a private root directory")
+    for root, name, data in [(boot, f, (HERE / f).read_bytes())
+                            for f in ("provision.py", "stream.toml", "compose.yaml")] + [
+            (UNITS, BOOT_UNIT, boot_unit(snap))]:
+        target = root / name
+        if root == UNITS and target.exists() and not target.read_text().startswith(
+                "[Unit]\nDescription=Wolf for the four VTM desktops\n"):
+            raise ValueError(f"Unrelated service already exists at {target}")
+        with tempfile.TemporaryDirectory(dir=root) as temp:
+            path = Path(temp) / name
+            write(path, data)
+            if root == UNITS:
+                path.chmod(0o644)
+            path.replace(target)
+    subprocess.run(["systemctl", "daemon-reload"], check=True)
+    subprocess.run(["systemctl", "enable", BOOT_UNIT], check=True)
+    print(f"Enabled {BOOT_UNIT} for future boots. Wolf is already running.")
+
+
+def boot_options(state):
+    boot = state["boot"]
+    owner = boot["owner"]
+    flags = ["--autostart", "--all-displays", boot["authority"], "--bind", state["bind"]]
+    for name in [owner] + [n for n in state["logins"] if n != owner]:
+        flags.extend(["--user", name])
+    if boot["gpu"]:
+        flags.extend(["--gpu", boot["gpu"]])
+    if state.get("snap"):
+        flags.append("--docker-snap")
+    if state.get("ssh_video"):
+        flags.append("--rustdesk")
+    args = options(flags)
+    if args.logins != state["logins"] or args.x11 != displays(state):
+        raise ValueError("An account or mapping changed. Reconfigure Wolf manually.")
+    return args
+
+
+def desktop_snapshot(args):
+    owner = args.logins[args.user[0]]
+    cookies, sizes = {}, {}
+    for number, source in args.screens.items():
+        actual = args.x11[number]
+        path = X11 / f"X{actual}"
+        if not path.is_socket() or path.stat().st_uid != owner:
+            raise ValueError(f"Waiting for X11 :{actual} owned by {args.user[0]}")
+        cookie = read_cookie(actual, source, owner)
+        sizes[number] = inspect_display(actual, authority(actual, cookie), owner)
+        cookies[number] = cookie
+    return cookies, sizes
+
+
+def ready_desktops(args):
+    # An old socket or a stale .Xauthority entry is not proof of readiness.
+    # Require two successful authenticated probes of the same four desktops.
+    last = None
+    for attempt in range(10):
+        if attempt:
+            time.sleep(2)
+        try:
+            current = desktop_snapshot(args)
+        except (ValueError, OSError, subprocess.SubprocessError) as exc:
+            last = None
+            print(f"Waiting for the desktop group. {exc}", flush=True)
+            continue
+        if current == last:
+            print("All four X11 desktops are ready and stable.", flush=True)
+            return current
+        last = current
+    raise RuntimeError("The four X11 displays are not ready yet. Wolf has not been started.")
+
+
+RECEIVER_SHA = "bcaa7be610fdc11af3b7af42947b80aa50c4c1605c0d0ec09e9fbd7c352f87c5"
+
+
+def install_relay(owner):
+    """Use the exact Linux x64 receiver included in the server release."""
+    if HERE == ROOT / "boot":
+        # No network requests or user-controlled executables at boot.
+        if (not (ROOT / "relay.py").is_file() or
+                hashlib.sha256((ROOT / "vtm-moonlight").read_bytes()).hexdigest() != RECEIVER_SHA):
+            raise RuntimeError("Reinstall the Wolf relay from the server release")
+        return
+    import platform
+    if platform.machine() not in ("x86_64", "amd64"):
+        raise ValueError("The bundled Wolf relay requires an x86-64 Linux server")
+    for path in (HERE / "vtm-moonlight-linux-x64", HERE.parent / "native/dist/vtm-moonlight",
+                 ROOT / "vtm-moonlight"):
+        if path.is_file() and path.stat().st_size <= 8 * 1024 * 1024:
+            data = path.read_bytes()
+            if hashlib.sha256(data).hexdigest() == RECEIVER_SHA:
+                break
+    else:
+        raise RuntimeError("Use the complete vtm-wolf-server release archive with its verified Linux receiver")
+    with tempfile.TemporaryDirectory(dir=ROOT) as temp:
+        for name, payload, mode in (("vtm-moonlight", data, 0o555),
+                                    ("relay.py", (HERE.parent / "wolf_session.py").read_bytes(), 0o444)):
+            path = Path(temp) / name
+            write(path, payload)
+            path.chmod(mode)
+            path.replace(ROOT / name)
+    account = pwd.getpwuid(owner)
+    subprocess.run([ROOT / "vtm-moonlight", "--check"], cwd="/", user=owner, group=account.pw_gid,
+                   extra_groups=[], check=True, timeout=8)
+
+
 def install(args, previous):
     for tool in ("xauth", "xdpyinfo", "setfacl", "docker"):
         if not shutil.which(tool):
@@ -487,6 +649,8 @@ def install(args, previous):
         print("Clipboard sync needs xclip. Video and input remain available.")
     if not shutil.which("ffmpeg"):
         print("The VNC video fallback needs FFmpeg.")
+    if args.rustdesk:
+        install_relay(args.logins[args.user[0]])
     if args.docker_snap:
         snap_directory()
         relay_units()
@@ -496,14 +660,17 @@ def install(args, previous):
         raise RuntimeError("No /dev/dri/renderD128. Omit --gpu to use software encoding.")
     print("Every listed login will have full access to every listed X11 display.")
     subprocess.run(["docker", "compose", "version"], check=True)
-    cookies = {}
-    sizes = {}
-    for number, source in args.screens.items():
-        actual = args.x11[number]
-        cookie = (read_cookie(actual, source) if isinstance(source, Path)
-                  else xvfb(actual, source, args.logins[args.user[0]]))
-        cookies[number] = cookie
-        sizes[number] = inspect_display(actual, authority(actual, cookie), args.logins[args.user[0]])
+    if args.autostart:
+        cookies, sizes = ready_desktops(args)
+    else:
+        cookies = {}
+        sizes = {}
+        for number, source in args.screens.items():
+            actual = args.x11[number]
+            cookie = (read_cookie(actual, source) if isinstance(source, Path)
+                      else xvfb(actual, source, args.logins[args.user[0]]))
+            cookies[number] = cookie
+            sizes[number] = inspect_display(actual, authority(actual, cookie), args.logins[args.user[0]])
     with tempfile.TemporaryDirectory(dir=ROOT) as temp:
         stage = Path(temp)
         state = build(stage, args, cookies, sizes, None if args.rotate else previous)
@@ -583,13 +750,20 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         current = ROOT / "state.json"
         previous = json.loads(current.read_text()) if current.exists() else None
-        if args.check:
+        if args.resume:
+            if previous and previous.get("boot"):
+                install(boot_options(previous), previous)
+        elif args.check:
             if not previous:
                 raise ValueError("VTM Wolf has not been installed")
             check(previous)
         else:
             args.docker_snap = args.docker_snap or shutil.which("docker") == "/snap/bin/docker"
             install(args, previous)
+            if args.autostart:
+                enable_boot(args.docker_snap)
+            elif previous and previous.get("boot"):
+                subprocess.run(["systemctl", "disable", BOOT_UNIT], check=True)
 
 
 if __name__ == "__main__":

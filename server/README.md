@@ -16,6 +16,36 @@ Keep unrelated trust groups on separate hosts. Use a distinct SSH login per
 person. A login can open multiple displays concurrently and has one Wolf
 session per display.
 
+## Use Wolf through RustDesk
+
+For a RustDesk connection, download the **vtm-wolf-server** ZIP from the
+[release](https://github.com/MaglioloLeonardo/MultiScreenVncConnector/releases/latest)
+and extract it on the Linux x86-64 server. It includes the Linux receiver.
+Use the host dependencies below. Run the following in the extracted directory
+as the owner of the X11 desktops. Replace `ben` with the additional trusted
+SSH login or omit `--user ben` to authorize just the owner.
+
+```sh
+bash server/setup-desktop.sh --rustdesk --autostart --user ben
+sudo systemctl is-enabled vtm-wolf-desktops.service
+sudo bash server/install.sh --check
+```
+
+This configures all four existing desktops, waits for them at boot and binds
+the Wolf ports only to `127.0.0.1`. No LAN address, VPN or public UDP port
+is needed. Keep RustDesk running on the server with TCP tunneling enabled.
+On the client, load the connection with the RustDesk ID, select **Use RustDesk**
+and open a screen in **Auto** or **Wolf only**. A working relay shows
+**Wolf · RustDesk**. The existing VNC services stay in place.
+
+On the Linux host Moonlight negotiates with Wolf over loopback. A separate SSH
+channel in RustDesk carries the length-prefixed HEVC frames and keyframe requests.
+Keyboard, mouse and clipboard remain on the input channel. Each receiver runs as
+the selected SSH user. In relay mode both the server and client TLS keys stay on the Linux host. The installer
+checks the receiver digest and its self-test. A source checkout can use the
+matching Linux release receiver in `native/dist/vtm-moonlight`. The release
+also provides the receiver source archive and license notices.
+
 ## Prepare the host
 
 Use 64-bit Linux with local SSH accounts, Python 3.10 or later, POSIX ACLs,
@@ -32,7 +62,7 @@ sudo apt-get install -y acl xauth x11-utils xinput libxi6 libxtst6 xclip \
 sudo docker compose version
 ```
 
-**Use a trusted LAN or encrypted VPN.** The manager needs a private IPv4 route
+**For direct Wolf use a trusted LAN or encrypted VPN.** The manager needs a private IPv4 route
 to the published Wolf ports. Set the optional `media_host` in `connection.json`
 if SSH uses a different address or a relay. The installer binds
 to loopback by default for local testing. For remote use, specify a local
@@ -51,7 +81,7 @@ traffic need a trusted network.
 | TCP | 47984, 48010 | Wolf HTTPS and RTSP |
 | UDP | 47999, 48100, 48200 | Control, video and audio |
 
-A TCP-only SSH tunnel cannot carry these UDP streams. Wolf's HTTP pairing port
+A TCP-only SSH tunnel needs the RustDesk relay described above for Wolf. Wolf's HTTP pairing port
 47989 stays inside the Compose network. The installer leaves firewall rules,
 SSH configuration and existing VNC services unchanged.
 
@@ -99,6 +129,45 @@ client. If the login has no access, check the authorized account list. For a
 missing profile check the mappings and rerun setup. Repeat after recreating an
 external desktop if its X11 cookie or dimensions have changed. The optional
 `xclip` package enables clipboard sync. FFmpeg is used for the VNC fallback.
+
+### Start Wolf after the desktops at every boot
+
+Run setup as the desktop owner while the desktops are running. The following
+example also grants the SSH login `ben` full access to the four desktops.
+Add other trusted logins with additional `--user` options. Use the same
+static LAN or VPN address that clients use for `media_host` in direct mode.
+Use `--rustdesk` instead for the loopback relay.
+
+```sh
+bash server/setup-desktop.sh --plan --user ben --autostart
+bash server/setup-desktop.sh --user ben --autostart
+sudo systemctl is-enabled vtm-wolf-desktops.service
+sudo bash server/install.sh --check
+```
+
+Setup starts and verifies Wolf immediately, then enables a systemd service for
+future boots. If you already installed the gateway, include the complete list
+of logins and type `REPLACE` at the prompt. Active streams will disconnect.
+Setup retains the existing Wolf identities for unchanged logins and displays.
+
+The service runs a root-owned copy under `/etc/vtm-wolf/boot`. It waits for
+network, Docker and any scheduled VNC units. It then checks all four X11
+sockets, their owner, authenticated display access, XTEST, XInput, dimensions
+and authorization cookies twice, two seconds apart. A failed check resets the
+sequence. If a desktop is late, systemd retries after ten seconds. Each boot
+rebuilds the access files for the exact saved login names and UIDs before
+starting Wolf. UID changes require the administrator to reconfigure access.
+The installer switches the container to Docker's
+[on-failure policy](https://docs.docker.com/engine/containers/start-containers-automatically/)
+so Docker cannot race the readiness checks on reboot.
+
+After reboot, inspect `sudo journalctl -b -u vtm-wolf-desktops.service`.
+If the VNC desktops are recreated during a session, wait for them to reopen,
+then use `sudo systemctl restart vtm-wolf-desktops.service` to refresh access.
+This interrupts existing Wolf streams. Use
+`sudo systemctl disable vtm-wolf-desktops.service` to disable future starts.
+Run setup again with `--autostart` after installing a newer server package to
+refresh the root-owned copy. Client updates leave server services alone.
 
 ### Docker Snap on Ubuntu
 

@@ -77,6 +77,61 @@ class WolfServer(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "VTM 103"):
                 wolf.plan(args)
 
+    def test_rustdesk_relay_stays_on_loopback_after_a_restart(self):
+        path = self.work / "source"
+        path.touch()
+        flags = ["--user", self.login, "--rustdesk", "--autostart", "--all-displays", str(path)]
+        args = wolf.options(flags)
+        self.assertEqual(args.bind, "127.0.0.1")
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            wolf.options(flags + ["--bind", "192.168.10.11"])
+        state = dict(bind=args.bind, logins=args.logins, x11=args.x11, sizes={}, ssh_video=True,
+                     boot=dict(owner=self.login, authority=str(path), gpu=None))
+        self.assertTrue(wolf.boot_options(state).rustdesk)
+
+    def test_boot_waits_for_two_matching_authenticated_desktop_groups(self):
+        old = ({"103": os.urandom(16)}, {"103": (640, 480)})
+        new = ({"103": os.urandom(16)}, {"103": (640, 480)})
+        probes = [ValueError("Waiting for :3"), old, new, OSError("Session reset"), new, new]
+        with (mock.patch.object(wolf, "desktop_snapshot", side_effect=probes) as snapshot,
+              mock.patch.object(wolf.time, "sleep"), contextlib.redirect_stdout(io.StringIO())):
+            self.assertEqual(wolf.ready_desktops(mock.Mock()), new)
+            self.assertEqual(snapshot.call_count, len(probes))
+
+    def test_no_docker_start_while_displays_are_missing(self):
+        path = self.work / "source"
+        path.touch()
+        args = wolf.options(["--user", self.login, "--autostart", "--all-displays", str(path)])
+        with (mock.patch.object(wolf, "desktop_snapshot", side_effect=ValueError("Waiting for :3")),
+              mock.patch.object(wolf.time, "sleep"), mock.patch.object(shutil, "which", return_value=True),
+              mock.patch.object(wolf, "docker") as docker, mock.patch.object(subprocess, "run"),
+              contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(RuntimeError, "not ready")):
+            wolf.install(args, None)
+        docker.assert_not_called()
+
+    def test_boot_loads_only_the_existing_grants(self):
+        path = self.work / "source"
+        path.touch()
+        args = wolf.options(["--user", self.login, "--all-displays", str(path)])
+        boot = dict(owner=self.login, authority=str(path), gpu=None)
+        state = dict(bind="10.0.0.5", logins=args.logins, x11=args.x11, sizes={}, snap=True, boot=boot)
+        saved = wolf.boot_options(state)
+        self.assertEqual((saved.bind, saved.logins, saved.x11), (state["bind"], args.logins, args.x11))
+        self.assertTrue(saved.docker_snap and saved.autostart)
+        state["logins"] = {self.login: 1234567}
+        with self.assertRaisesRegex(ValueError, "account or mapping"):
+            wolf.boot_options(state)
+        service = wolf.boot_unit(True)
+        self.assertIn("snap.docker.dockerd.service", service)
+        self.assertIn("/etc/vtm-wolf/boot/provision.py --resume", service)
+        self.assertIn("Restart=on-failure", service)
+        self.assertNotIn(str(path), service)
+        self.assertNotIn("unless-stopped", wolf.compose("10.0.0.5", None, True, True))
+        self.assertIn("restart: on-failure", wolf.compose("10.0.0.5", None, True, True))
+        self.assertIn("restart: unless-stopped", wolf.compose("10.0.0.5", None))
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            wolf.options(["--user", self.login, "--autostart", "--xvfb", "102=640x480"])
+
     def test_docker_snap_mounts_only_private_server_configuration_and_unix_relays(self):
         template = wolf.compose("127.0.0.1", None, snap=True)
         self.assertIn(f"{wolf.SNAP}/cfg:/run/vtm-config:ro", template)

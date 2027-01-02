@@ -2,6 +2,7 @@
 import os
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -28,6 +29,8 @@ class StreamUI(unittest.TestCase):
         self.win = app.TunnelManagerApp(self.root, self.settings)
 
     def tearDown(self):
+        for timer in self.win.timers.values():
+            self.root.after_cancel(timer)
         self.assertFalse(self.errors)
 
     def test_select_individual_and_all(self):
@@ -94,3 +97,77 @@ class StreamUI(unittest.TestCase):
         root.update()
         self.assertEqual(canvas.yview(), (0.0, 1.0))
         self.assertEqual(row.screen.winfo_rooty(), first)
+
+
+    def test_rustdesk_checkbox_routes_ssh_and_saves_the_choice(self):
+        win, app = self.win, self.app
+        with mock.patch.object(app.SERVER, "rustdesk_id", "test-peer"), mock.patch.object(win, "_reconnect"):
+            win.render()
+            self.root.update()
+            self.assertTrue(win.rustdesk_option.winfo_ismapped())
+            self.assertTrue(win.route.use_rustdesk)
+            self.assertIn("SSH", win.transport_note.cget("text"))
+            win.rustdesk_option.invoke()
+            self.assertFalse(app.Settings(self.settings.path)["use_rustdesk"])
+            self.assertFalse(win.route.use_rustdesk)
+            self.assertIn("UDP", win.transport_note.cget("text"))
+            win.rustdesk_option.invoke()
+            self.assertTrue(win.route.use_rustdesk)
+
+    def test_update_does_not_move_or_refit_the_display_table(self):
+        win, root = self.win, self.root
+        def layout():
+            root.update()
+            return (root.geometry(), win.table_canvas.winfo_height(),
+                    win.rows[103].screen.winfo_rooty(), win.programs_button.winfo_rootx())
+
+        before = layout()
+        with mock.patch.object(self.app.updater.UpdateJob, "run"), mock.patch.object(win, "_fit") as fit:
+            win.update_button.invoke()
+            self.assertEqual(layout(), before)
+            self.assertTrue(win.cancel_button.winfo_ismapped())
+            self.assertTrue(win.update_bar.winfo_ismapped())
+            win._show_progress("Downloading", 20, 100)
+            self.assertEqual(layout(), before)
+            with mock.patch.object(win.update_status, "configure") as draw:
+                win._show_progress("Downloading", 20, 100)
+                draw.assert_not_called()
+            win.cancel_button.invoke()
+            self.assertEqual(layout(), before)
+            self.assertFalse(win.update_panel.winfo_ismapped())
+            self.assertFalse(win.updating)
+            fit.assert_not_called()
+
+    def test_unchanged_status_does_not_repaint(self):
+        win = self.win
+        with mock.patch.object(win.rows[103].text, "configure") as draw, mock.patch.object(win, "_fit") as fit:
+            for i in range(10):
+                win.render()
+            draw.assert_not_called()
+            fit.assert_not_called()
+            win.status[103] = self.app.Status(self.app.FAILED, detail="Check the address")
+            win.render()
+            draw.assert_called_once()
+
+    def test_periodic_port_scan_is_async_and_discards_stale_results(self):
+        win = self.win
+        paused, proceed = threading.Event(), threading.Event()
+
+        def scan(ports):
+            paused.set()
+            proceed.wait(3)
+            return {self.app.port_for(103): 100}
+
+        with mock.patch.object(self.app.system, "listening_ports", side_effect=scan) as listening:
+            win._poll_ports()
+            try:
+                self.assertTrue(paused.wait(2))
+                self.assertTrue(win.port_scan.is_alive())
+                win._poll_ports()
+                self.assertEqual(listening.call_count, 1)
+                win.port_generation += 1
+            finally:
+                proceed.set()
+                win.port_scan.join(2)
+            win._pump()
+            self.assertNotIn(103, win.foreign)

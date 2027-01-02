@@ -50,6 +50,7 @@ class VideoOptions:
     settings: str = ""    # preferences shared with the manager
     media_host: str = ""
     backend: str = "legacy"
+    rustdesk: bool = False
 
 
 # ───────────────────────── Command run on the server ─────────────────────────

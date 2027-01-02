@@ -1,6 +1,6 @@
 # VNC Tunnel Manager
 
-**3.0.1** streams Linux X11 desktops to Windows and Linux. Manager displays
+**3.0.2** streams Linux X11 desktops to Windows and Linux. Manager displays
 `102`–`105` can show X11 `:2`–`:5` or a custom set of desktops.
 Multiple viewers can work on the same applications with shared or independent input.
 
@@ -12,13 +12,17 @@ Keep the connection file private and separate from the download.
 
 1. On the display host, follow the [Wolf setup guide](server/README.md). Grant each person
    a separate SSH login and set up only the screens everyone in the group can access.
+   For existing desktops `:2`–`:5`, the [optional boot service](server/README.md#start-wolf-after-the-desktops-at-every-boot)
+   waits for all four authenticated displays before starting Wolf.
 2. On the client, load `connection.json` or keep your saved 2.x settings. Use a trusted LAN
-   or encrypted VPN for Wolf. Verify the SSH host key on first connection.
+   or encrypted VPN for direct Wolf, or choose **Use RustDesk** with the
+   [RustDesk server setup](server/README.md#use-wolf-through-rustdesk).
+   Verify the SSH host key on first connection.
 3. Select **Auto** in the row’s **Video mode** menu. Click **Open screen**.
    The row shows the active video route and the names of connected users.
 
 Existing hosts can use the [VNC fallback with encrypted UDP video](server/UDP.md).
-If you have only an SSH or RustDesk TCP tunnel, choose **VNC · SSH**.
+With a RustDesk tunnel, **Auto** tries the Wolf relay and then **VNC · SSH**.
 The server setup runs separately from client updates. The manager never installs
 services, opens firewall ports or replaces a desktop on the server by itself.
 
@@ -73,7 +77,8 @@ This is what it looks like (`connection.example.json`):
 ```
 
 - Set `media_host` to a separate LAN or VPN address when the direct video route differs from `host`.
-  Leave it empty or omit it to use `host`. SSH still uses `host` and `ssh_port`.
+  Leave it empty or omit it to use `host` for direct video. The RustDesk relay does
+  not use a separate media address.
 - `users`: the user names the program suggests, the usual one first. Others can be added in the window.
 - `password`: every user starts with this one. Its first 8 characters are also the VNC password of the displays.
 - `rustdesk_id`: empty, or left out, to do without RustDesk. Its password is not the SSH one.
@@ -158,7 +163,8 @@ the right one and remembers it. On Windows it is encrypted: only your account on
 **Open screen** opens the SSH tunnel and the viewer. Choose a **Video mode** for
 one row or use **Set all displays** to apply a single choice to every row. The line
 below each menu shows the planned connection before opening and the actual route
-once connected. **Auto** can show **VNC · UDP** when Wolf is unavailable.
+once connected. If Wolf is unavailable, **Auto** can show **VNC · SSH** through
+RustDesk or **VNC · UDP** on a direct connection.
 
 Each display remembers its choice. Upgrading keeps the previous transport for
 displays that used H.265 and selects **Classic VNC** wherever H.265 was off.
@@ -167,7 +173,7 @@ only the affected screens in place. **Line speed** applies to all displays.
 
 | Setting | Video | Keyboard, mouse and clipboard |
 | --- | --- | --- |
-| Auto (default) | Wolf first, then VNC with UDP if Wolf fails | Follows the active route |
+| Auto (default) | Wolf first, then VNC over SSH for RustDesk or UDP for direct connections | Follows the active route |
 | Wolf only | GameStream via Moonlight, HEVC, 60 fps requested | Ordered SSH input and X11 clipboard, no RFB connection |
 | VNC · UDP | FFmpeg HEVC at 30 fps over authenticated, encrypted UDP | RFB through SSH, with independent input over SSH |
 | VNC · SSH | FFmpeg HEVC at 30 fps through SSH | Same controls as VNC with UDP |
@@ -178,9 +184,14 @@ and keyframe requests. The manager uses the same local viewer on both platforms 
 keep the toolbar and independent input consistent. Wolf negotiates silent audio.
 There is no desktop sound or gamepad forwarding.
 
-The manager gets per-login, per-display credentials over verified SSH and checks the
-Wolf server certificate before launching the selected desktop. **Use Wolf only on
-a trusted network.** RTSP and video need a protected route. The client accepts
+For direct video the manager gets per-login, per-display credentials over verified SSH
+and checks the Wolf server certificate before launching the selected desktop.
+In RustDesk mode Moonlight runs on the Linux display server and sends framed
+HEVC over a separate pinned SSH connection. No video port needs to be reachable
+from the client. The row shows **Wolf · RustDesk**. The video keeps its original
+encoding. RustDesk's TCP tunnel can add latency during packet loss.
+
+**Use direct Wolf only on a trusted network.** RTSP and video need a protected route. The client accepts
 private IPv4 addresses, the shared VPN range `100.64.0.0/10` and loopback.
 Keep the Wolf ports off the public Internet. See [server networking](server/README.md).
 A successful TCP tunnel alone does not establish a UDP route.
@@ -283,12 +294,15 @@ sending the password.
 
 ## How SSH reaches the server
 
-These routes cover TCP. UDP video still travels directly to `media_host` or `host`.
+**Use RustDesk** is enabled by default for connections with a RustDesk ID.
+This skips the direct SSH probe. The client can reuse a RustDesk tunnel on
+local port 2222 or start its bundled RustDesk and forward SSH through it.
+The manager tries port 22 and the configured SSH port on the remote side.
+The Wolf relay and **VNC · SSH** both use this tunnel.
 
-1. It tries the direct connection, and uses it if the server answers.
-2. If RustDesk already has a tunnel open on local port 2222, opened by you, it uses that one.
-3. Otherwise it starts its own RustDesk, hidden, opens a "TCP tunnel" to the server's ID and sends the
-   same SSH connection through it. It finds the SSH port by itself: 22 first, then `ssh_port`.
+Clear **Use RustDesk** to try direct SSH first, with RustDesk as a backup.
+An explicit **VNC · UDP** selection still needs a direct UDP route. Changing
+the checkbox reconnects active tunnels.
 
 One RustDesk serves all the displays and closes with the last tunnel. Used this way, it does **not** let
 anyone control this PC. If it has to ask you something, its window appears by itself; **Show RustDesk**
@@ -375,7 +389,7 @@ Build on Ubuntu 22.04 for compatibility with newer systems.
 ```sh
 sudo apt install python3-venv python3-tk libpython3.10 binutils build-essential cmake git libssl-dev libexpat1-dev
 sh linux/build.sh
-./vnc-tunnel-manager --check-install 3.0.1
+./vnc-tunnel-manager --check-install 3.0.2
 ```
 
 The build uses `linux/tools`. To rebuild plink from PuTTY source see `linux/build_plink.sh`.

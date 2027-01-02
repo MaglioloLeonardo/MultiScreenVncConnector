@@ -73,12 +73,14 @@ class Desktop(unittest.TestCase):
         root.focus_force()
         for independent in (False, True):
             with self.subTest(independent=independent):
-                opt = VideoOptions(number, number + 5900, "", user=user, independent_pointers=independent)
+                opt = VideoOptions(number, number + 5900, "", user=user, independent_pointers=independent,
+                                   rustdesk=os.environ.get("VTM_TEST_RELAY") == "1")
                 events = queue.Queue()
                 ctrl, stream, frame = wolf.open_wolf(opt, "127.0.0.1", LocalRemote,
                                                       lambda *msg: events.put(msg))
                 try:
                     self.assertTrue(ctrl.ready)
+                    self.assertEqual(getattr(stream, "relayed", False), opt.rustdesk)
                     self.assertGreaterEqual(frame.width, 480)
                     self.assertGreaterEqual(frame.height, 360)
                     plane = frame.reformat(format="rgb24").planes[0]
