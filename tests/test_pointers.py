@@ -186,6 +186,7 @@ class Protocol(unittest.TestCase):
     def test_focus_changes_on_click_only_and_does_not_follow_scroll_or_drag(self):
         server = mpx.Pointers.__new__(mpx.Pointers)
         server.id, server.display, server.mask, server.last_pos = 10, 1, 0, None
+        server.cancelled, server.core, server.root = False, 0, 23
         server.keyboard, server.move, server.button, server.check_selected = [mock.Mock() for _ in range(4)]
         server.position = mock.Mock(return_value=(0, 0))
         for line in (b"10 10 0", b"10 10 1", b"19 21 1", b"19 21 0", b"22 23 8", b"22 23 0", b"41 45 0",
@@ -194,11 +195,83 @@ class Protocol(unittest.TestCase):
         server.keyboard.focus.assert_called_once_with(10, 10)
         self.assertEqual(server.keyboard.key.call_args_list, [mock.call(1, 65507), mock.call(0, 65507)])
         server.keyboard.text.assert_called_once_with(97, 0, 0)
-        self.assertEqual(server.move.call_count, 4)
+        self.assertEqual(server.move.call_count, 5)  # refresh even at the previous coordinates
         server.id = 0
         for line in (b"10 10 0", b"k 1 65507", b"t 97"):
             with self.assertRaises(ValueError):
                 server.input(line)
+
+    def test_slow_peer_reader_does_not_block_or_corrupt_messages(self):
+        reports = mpx.Reports()
+        data = bytearray()
+
+        def slow(fd, packet):
+            if not data:
+                data.extend(packet[:8])
+                return 8
+            data.extend(packet)
+            return len(packet)
+
+        one, two = [[self.key, "alice", 1, 2, 0]], [[self.key, "alice", 3, 4, 1]]
+        with mock.patch.object(mpx.os, "write", side_effect=BlockingIOError):
+            self.assertTrue(reports.flush(one))
+            self.assertFalse(reports.flush(two))
+        reports.unmapped = True
+        with mock.patch.object(mpx.os, "write", side_effect=slow):
+            self.assertFalse(reports.flush(two))
+            self.assertFalse(reports.flush(two))
+            self.assertTrue(reports.flush(two))
+        self.assertEqual(data.decode().splitlines(), [
+            "VTM:peers " + json.dumps(one), "VTM:unmapped", "VTM:peers " + json.dumps(two)])
+
+    def test_tap_burst_preserves_both_edges_after_motion_and_focus(self):
+        session = ps.PointerSession(VideoOptions(102, 6002, ""), None, mock.Mock())
+        session.ready = True
+        for i in range(100):
+            session.send(i, 20, 1)
+            session.send(i, 20, 0)
+        data = b"".join(line for _, line in session.outgoing)
+        self.assertEqual(data, "".join(f"{i} 20 1\n{i} 20 0\n" for i in range(100)).encode())
+        session.close()
+
+    def test_competing_click_waits_only_on_same_window_and_checks_target(self):
+        server = mpx.Pointers.__new__(mpx.Pointers)
+        server.id, server.display, server.core, server.mask = 10, 1, 2, 0
+        server.error = server.cancelled = False
+        server.keyboard, server.transition, server.enter = mock.Mock(), mock.Mock(), mock.Mock()
+        server.grab, server.ungrab, server.sync = mock.Mock(), mock.Mock(), mock.Mock()
+        server.check_selected = mock.Mock()
+        server.masters = mock.Mock(return_value={b"Virtual core pointer": (2, 3)})
+        server.widget = mock.Mock(return_value=(13, 14, 5, 6))
+        server.position = mock.Mock(return_value=(80, 90, 1, 888))
+        with mock.patch.object(mpx.select, "select") as poll, mock.patch.object(mpx.time, "sleep") as pause:
+            server.input(b"100 100 1", last=True)
+            server.transition.assert_called_once()
+            server.grab.assert_not_called()
+            poll.assert_not_called()
+            pause.assert_not_called()
+            server.transition.reset_mock()
+            server.position.return_value = (80, 90, 0, 13)
+            server.widget.side_effect = [(13, 14, 5, 6), (50, 51, 5, 6)]
+            server.input(b"100 100 1", last=True)
+            poll.assert_called_once()
+            self.assertTrue(server.cancelled)
+            server.input(b"115 120 1")
+            server.input(b"115 120 0")
+            self.assertFalse(server.cancelled)
+            server.transition.assert_not_called()
+            server.enter.assert_not_called()
+
+    def test_vanishing_widget_or_departing_peer_does_not_disable_input(self):
+        server = mpx.Pointers.__new__(mpx.Pointers)
+        server.error = False
+        server.xi_opcode = mpx.Int(131)
+        for code, request, minor in [(3, 25, 0), (3, 40, 0), (129, 131, 40)]:
+            err = mpx.XError(code=code, request=request, minor=minor)
+            server.on_error(1, mpx.c.pointer(err))
+            self.assertFalse(server.error)
+        server.on_error(1, mpx.c.pointer(mpx.XError(code=3, request=131, minor=49)))
+        self.assertTrue(server.error)
 
     def test_timeout_disables_input_and_closes_link(self):
         post = mock.Mock()

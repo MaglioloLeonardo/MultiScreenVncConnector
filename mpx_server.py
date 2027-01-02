@@ -34,6 +34,23 @@ class Buttons(c.Structure):
     _fields_ = [("length", Int), ("mask", c.POINTER(c.c_ubyte))]
 
 
+class XError(c.Structure):
+    _fields_ = [("type", Int), ("display", Ptr), ("resource", c.c_ulong), ("serial", c.c_ulong),
+                ("code", c.c_ubyte), ("request", c.c_ubyte), ("minor", c.c_ubyte)]
+
+
+class Crossing(c.Structure):
+    """XCrossingEvent. Allocate a whole XEvent for XSendEvent."""
+    _fields_ = [("type", Int), ("serial", c.c_ulong), ("synthetic", Int), ("display", Ptr),
+                ("window", Window), ("root", Window), ("child", Window), ("time", c.c_ulong),
+                ("x", Int), ("y", Int), ("rx", Int), ("ry", Int), ("mode", Int), ("detail", Int),
+                ("same_screen", Int), ("focus", Int), ("state", c.c_uint)]
+
+
+class Event(c.Union):
+    _fields_ = [("crossing", Crossing), ("pad", c.c_long * 24)]
+
+
 def bind(library, name, result, *args):
     func = getattr(library, name)
     func.argtypes, func.restype = args, result
@@ -186,14 +203,18 @@ class Pointers:
         self.selected = bind(xi, "XIGetClientPointer", Int, Ptr, Window, Ptr)
         self.query = bind(xi, "XIQueryPointer", Int, Ptr, Int, Window, *([Ptr] * 9))
         self.move = bind(xt, "XTestFakeMotionEvent", Int, Ptr, Int, Int, Int, c.c_ulong)
+        self.notify = bind(x, "XSendEvent", Int, Ptr, Window, Int, c.c_long, Ptr)
         self.button = bind(xt, "XTestFakeButtonEvent", Int, Ptr, c.c_uint, Int, c.c_ulong)
         self.display = d = bind(x, "XOpenDisplay", Ptr, c.c_char_p)(None)
         if not d:
             raise RuntimeError("no display")
         self.root = bind(x, "XDefaultRootWindow", Window, Ptr)(d)
         self.error = False
-        # A peer can leave between XIQueryDevice and XIQueryPointer.
-        self.handler = c.CFUNCTYPE(Int, Ptr, Ptr)(self.on_error)
+        extension = bind(x, "XQueryExtension", Int, Ptr, c.c_char_p, Ptr, Ptr, Ptr)
+        self.xi_opcode = Int()
+        if not extension(d, b"XInputExtension", c.byref(self.xi_opcode), c.byref(Int()), c.byref(Int())):
+            raise RuntimeError("XInput required")
+        self.handler = c.CFUNCTYPE(Int, Ptr, c.POINTER(XError))(self.on_error)
         bind(x, "XSetErrorHandler", Ptr, Ptr)(self.handler)
         major, minor = Int(2), Int(0)
         if bind(xi, "XIQueryVersion", Int, Ptr, Ptr, Ptr)(d, c.byref(major), c.byref(minor)) or major.value < 2:
@@ -204,8 +225,19 @@ class Pointers:
         self.id = self.mask = 0
         self.keyboard = Keyboard(x, xi, xt, d, self.root)
         self.last_pos = None
+        self.core = 0
+        self.hover = None
+        self.cancelled = False
 
     def on_error(self, display, event):
+        err = event.contents
+        # A tooltip can vanish during ListProperties, SendEvent or
+        # TranslateCoords. A peer can leave during XIQueryPointer (which
+        # already reports failure to its caller). Neither invalidates input.
+        if err.code == 3 and err.request in (21, 25, 40):  # BadWindow
+            return 0
+        if err.request == self.xi_opcode.value and err.minor == 40:
+            return 0
         self.error = True
         return 0
 
@@ -221,7 +253,9 @@ class Pointers:
             self.free_devices(items)
 
     def start(self, name):
-        if name + b" pointer" in self.masters():
+        devices = self.masters()
+        self.core = devices.get(b"Virtual core pointer", (0, 0))[0]
+        if name + b" pointer" in devices:
             raise RuntimeError("duplicate name")
         d = self.display
         self.name = name + b" pointer"
@@ -238,22 +272,134 @@ class Pointers:
         if (not self.selected(self.display, 0, c.byref(chosen)) or chosen.value != self.id or self.error):
             raise RuntimeError("independent pointer unavailable")
 
-    def send(self, x, y, mask):
-        if not self.id or not (0 <= x < 65536 and 0 <= y < 65536 and 0 <= mask < 128):
-            raise ValueError("invalid input")
-        self.check_selected()
-        if self.last_pos != (x, y):
+    def widget(self, x, y):
+        """Return the top-level and deepest child at this point on the root."""
+        top, current = 0, self.root
+        child, dx, dy = Window(), Int(), Int()
+        for _ in range(32):
+            if not self.keyboard.translate(self.display, self.root, current, x, y,
+                                           c.byref(dx), c.byref(dy), c.byref(child)):
+                return None
+            if not child.value:
+                return (top, current, dx.value, dy.value) if top else None
+            current = child.value
+            top = top or current
+
+    def enter(self, widget, x, y):
+        # Some core X11 toolkits track just one hovered control per application.
+        # Refresh the child *under* this cursor, without warping the other mouse,
+        # sending any synthetic clicks or changing another client's pointer.
+        if not widget or widget[0] == widget[1]:
+            return
+        _, target, dx, dy = widget
+        event = Event()
+        # EnterNotify, NotifyNormal, NotifyNonlinear, EnterWindowMask
+        event.crossing = Crossing(7, 0, 1, self.display, target, self.root, 0, 0,
+                                  dx, dy, x, y, 0, 3, 1, 0, 0)
+        self.notify(self.display, target, 0, 1 << 4, c.byref(event))
+
+    def restore_hover(self, x, y, released):
+        # Keep the ordinary VNC user's stationary widget usable even if an MPX
+        # mouse has just crossed a button in that same application.
+        if not self.core:
+            return
+        core = self.position(self.core, child_window=True)
+        if not core or not core[3]:
+            self.hover = None
+            return
+        cx, cy, _, top = core
+        here = self.widget(x, y)
+        before, self.hover = self.hover, here[:2] if here else None
+        if before == self.hover and not released:
+            return
+        if (here and here[0] == top) or (before and before[0] == top):
+            other = self.widget(cx, cy)
+            if other and other[0] == top and (not here or other[1] != here[1]):
+                self.enter(other, cx, cy)
+
+    def press(self, x, y, mask, last):
+        # A core toolkit can track just one pressed widget. Do not let a
+        # quick MPX tap straddle a normal user's click in the same window.
+        here = self.widget(x, y)
+        if not here:
+            self.transition(x, y, mask, True)
+            return
+        d = self.display
+        peers = [dev for dev, _ in self.masters().values() if dev != self.id]
+
+        def competing():
+            states = [self.position(dev, child_window=True) for dev in peers]
+            return [s for s in states if s and s[3] == here[0]]
+
+        end = time.monotonic() + 0.10
+        if last and here[0] != here[1] and self.core:
+            shared = self.position(self.core, child_window=True)
+            if shared and shared[3] == here[0] and not shared[2] & 7:
+                # Any next packet (motion, release, key) ends this grace
+                # period immediately. No lock is held during either wait.
+                select.select([0], [], [], .075)
+        while True:
+            same = competing()
+            if time.monotonic() < end and any(s[2] & 7 for s in same):
+                time.sleep(.003)
+                continue
+            current = self.widget(x, y)
+            if not current or current[:2] != here[:2]:
+                # Do not replay a delayed click on a new window.
+                self.cancelled = True
+                return
+            # Our device can disappear during the wait. Do not send a
+            # pending press via the server's fallback core device.
+            self.check_selected()
+            if not same:
+                if len(peers) > 1:
+                    self.enter(current, x, y)
+                self.transition(x, y, mask, True)
+                return
+            # Only serialize contested presses. Keep tree walks, focus
+            # changes and all waiting outside the short X11 transaction.
+            self.keyboard.focus(x, y)
+            self.grab(d)
+            try:
+                if time.monotonic() < end and any(s[2] & 7 for s in competing()):
+                    continue
+                self.check_selected()
+                self.enter(current, x, y)
+                self.transition(x, y, mask, True, focused=True)
+                return
+            finally:
+                self.ungrab(d)
+                self.sync(d, 0)
+
+    def transition(self, x, y, mask, press=False, focused=False):
+        released = self.mask & 7 and not mask & 7
+        moved = self.last_pos != (x, y)
+        if moved or press:  # an application may have warped this pointer
             self.move(self.display, -1, x, y, 0)
             self.last_pos = x, y
-        if (mask & ~self.mask) & 7 and not self.mask & 7:
+        if press and not focused:
             self.keyboard.focus(x, y)
         for i in range(7):
             bit = 1 << i
             if (self.mask ^ mask) & bit:
                 self.button(self.display, i + 1, int(bool(mask & bit)), 0)
         self.mask = mask
+        if not mask and (moved or released):
+            self.restore_hover(x, y, released)
 
-    def input(self, line):
+    def send(self, x, y, mask, *, last=False):
+        if not self.id or not (0 <= x < 65536 and 0 <= y < 65536 and 0 <= mask < 128):
+            raise ValueError("invalid input")
+        if self.cancelled:
+            self.cancelled = bool(mask & 7)
+            return
+        self.check_selected()
+        if mask & 7 and not self.mask & 7:
+            self.press(x, y, mask, last)
+        else:
+            self.transition(x, y, mask)
+
+    def input(self, line, last=False):
         if not self.id:
             raise ValueError("view only")
         if line.startswith(b"k "):
@@ -264,10 +410,10 @@ class Pointers:
             self.check_selected()
             state = self.position(self.id, keyboard=True)
             return state is not None and self.keyboard.text(int(line[2:]), *state)
-        self.send(*map(int, line.split()))
+        self.send(*map(int, line.split()), last=last)
         return True
 
-    def position(self, device, keyboard=False):
+    def position(self, device, keyboard=False, child_window=False):
         root, child, x, y, wx, wy = Window(), Window(), Double(), Double(), Double(), Double()
         buttons, mods, group = Buttons(), (Int * 4)(), (Int * 4)()
         ok = self.query(self.display, device, self.root,
@@ -276,7 +422,8 @@ class Pointers:
             if ok:
                 if keyboard:
                     return group[3], mods[2]
-                return int(x.value), int(y.value), buttons.mask[0] >> 1 if buttons.length else 0
+                pos = int(x.value), int(y.value), buttons.mask[0] >> 1 if buttons.length else 0
+                return (*pos, child.value) if child_window else pos
         finally:
             if buttons.mask:
                 self.free(buttons.mask)
@@ -325,9 +472,36 @@ class Pointers:
             self.close_display(d)
 
 
+class Reports:
+    """Keep only the latest peer state while the SSH reader catches up."""
+
+    def __init__(self):
+        self.pending = b""
+        self.unmapped = False
+
+    def flush(self, rows=None):
+        # Finish even partial lines in order. Never block a button release
+        # on an overlay update or flood SSH with stale positions.
+        if not self.pending:
+            if self.unmapped:
+                self.pending = b"VTM:unmapped\n"
+                self.unmapped = False
+            if rows is not None:
+                self.pending += ("VTM:peers " + json.dumps(rows) + "\n").encode()
+        elif rows is not None:
+            rows = None
+        if self.pending:
+            try:
+                self.pending = self.pending[os.write(1, self.pending):]
+            except BlockingIOError:
+                pass
+        return rows is not None
+
+
 def serve(pointers):
     # A stalled reader must not strand a pressed button or block cleanup.
     os.set_blocking(1, False)
+    reports = Reports()
     pending, previous = b"", None
     now = time.monotonic()
     next_frame = last_report = 0
@@ -335,10 +509,7 @@ def serve(pointers):
     while now < deadline:
         if now >= next_frame:
             rows = pointers.snapshot()
-            if rows != previous or now - last_report >= 2:
-                data = ("VTM:peers " + json.dumps(rows) + "\n").encode()
-                if os.write(1, data) != len(data):
-                    return
+            if reports.flush(rows if rows != previous or now - last_report >= 2 else None):
                 previous, last_report = rows, now
             next_frame = now + 0.05
         if select.select([0], [], [], max(0, next_frame - time.monotonic()))[0]:
@@ -348,9 +519,9 @@ def serve(pointers):
             *lines, pending = (pending + data).split(b"\n")
             if len(pending) > 40:
                 raise ValueError("invalid input")
-            for line in lines:
-                if line != b"." and not pointers.input(line):
-                    os.write(1, b"VTM:unmapped\n")
+            for index, line in enumerate(lines):
+                if line != b"." and not pointers.input(line, last=index + 1 == len(lines)):
+                    reports.unmapped = True
             pointers.sync(pointers.display, 0)
             if pointers.error:
                 raise RuntimeError("input failed")

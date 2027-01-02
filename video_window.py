@@ -354,6 +354,8 @@ class VideoWindow:
 
     def __init__(self, options: VideoOptions, remote_port: int, start_stream, start_pointer=None):
         os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
+        # A click that activates a viewer is also the first click in it.
+        os.environ.setdefault("SDL_MOUSE_FOCUS_CLICKTHROUGH", "1")
         if sys.platform == "linux":
             # X11 even where there is Wayland, as for the main window: without this, SDL can also end up
             # drawing a window nobody sees. And no OpenGL to show the picture: it is slower on a PC
@@ -423,8 +425,9 @@ class VideoWindow:
             pg.key.start_text_input()
             if not self.options.images:
                 self.open_stream()
-            else:
-                self.open_pointer()
+            # Input has its own display probe and owner retry. Start it while
+            # the encoder warms up, without replaying clicks from before login.
+            self.open_pointer()
             self.loop()
         finally:
             self.release_keys()
@@ -675,7 +678,6 @@ class VideoWindow:
                 raise VideoError("The server needs FFmpeg with an H.265 encoder "
                                  "(hevc_nvenc, hevc_vaapi or libx265).")
             self.encoder = name
-            self.open_pointer()
             self.set_title()
             if name == "cpu":
                 why = re.sub(r"\[[^]]*\] *", "", why)

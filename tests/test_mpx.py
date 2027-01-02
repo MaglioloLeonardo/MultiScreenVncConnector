@@ -2,6 +2,7 @@
 import json
 import os
 import queue
+import socket
 import subprocess
 import sys
 import tempfile
@@ -97,6 +98,121 @@ root.mainloop()
         threading.Thread(target=read, daemon=True).start()
         self.assertEqual(events.get(timeout=4), "ready")
         return events
+
+    def shared(self):
+        # Only the disposable CI server has this private, local RFB socket.
+        from video_window import RfbInput
+        client = RfbInput.__new__(RfbInput)
+        client.sock = socket.socket(socket.AF_UNIX)
+        self.addCleanup(client.close)
+        client.sock.settimeout(4)
+        client.sock.connect(os.environ["VTM_TEST_VNC_SOCKET"])
+        client.levels = None
+        client.handshake()
+        return client
+
+    @staticmethod
+    def tap(proc, x, y):
+        # The SSH pipe can deliver both transitions in a single read.
+        print(f"{x} {y} 1\n{x} {y} 0", file=proc.stdin, flush=True)
+
+    @unittest.skipUnless(os.environ.get("VTM_TEST_VNC_SOCKET"), "needs the disposable RFB server")
+    def test_regular_vnc_and_two_independent_users(self):
+        left, middle, right = self.receiver(0), self.receiver(350), self.receiver(700)
+        shared = self.shared()
+        a, b = self.open("VTM-123456789abc-alice"), self.open("VTM-abc123456789-bob")
+        self.move(a, 100, 110, 0)
+        self.move(b, 500, 110, 0)
+        self.expect(a, {"123456789abc": ("alice", 100, 110, 0), "abc123456789": ("bob", 500, 110, 0)})
+        for y in range(100, 125):
+            self.tap(a, 100, y)
+            self.tap(b, 500, y)
+            shared.pointer(800, y, 1)
+            shared.pointer(800, y, 0)
+        for events, x in [(left, 100), (middle, 500), (right, 800)]:
+            for y in range(100, 125):
+                self.assertEqual(events.get(timeout=4), f"down {x} {y}")
+                self.assertEqual(events.get(timeout=4), f"up {x} {y}")
+        self.move(a, 100, 125, 1)
+        self.assertEqual(left.get(timeout=4), "down 100 125")
+        shared.pointer(810, 150, 1)
+        self.assertEqual(right.get(timeout=4), "down 810 150")
+        self.close(a)
+        self.assertEqual(left.get(timeout=4), "up 100 125")
+        shared.pointer(830, 160, 1)
+        self.assertEqual(right.get(timeout=4), "drag 830 160")
+        shared.pointer(830, 160, 0)
+        self.assertEqual(right.get(timeout=4), "up 830 160")
+        self.tap(b, 540, 130)
+        self.assertEqual(middle.get(timeout=4), "down 540 130")
+        self.assertEqual(middle.get(timeout=4), "up 540 130")
+
+    @unittest.skipUnless(os.environ.get("VTM_TEST_VNC_SOCKET"), "needs the disposable RFB server")
+    def test_mixed_clicks_in_one_legacy_window_activate_both_buttons(self):
+        # Raw X events can all arrive even when a toolkit silently ignores
+        # a click. Count actual commands on two controls, not just events.
+        import tkinter as tk
+        root = tk.Tk()
+        self.addCleanup(root.destroy)
+        root.overrideredirect(True)
+        root.geometry("300x300+0+50")
+        hits = []
+        for i in range(2):
+            button = tk.Button(root, text=str(i), command=lambda i=i: hits.append(i))
+            button.place(x=150 * i, y=0, width=150, height=300)
+        root.update()
+
+        def expect_hits(count):
+            end = time.monotonic() + 3
+            while len(hits) < count and time.monotonic() < end:
+                root.update()
+                time.sleep(.002)
+            self.assertEqual(len(hits), count, hits)
+
+        shared = self.shared()
+        shared.pointer(200, 100, 1)
+        shared.pointer(200, 100, 0)
+        expect_hits(1)
+        self.assertEqual(hits.pop(), 1)
+        a = self.open("VTM-123456789abc-alice")
+        self.move(a, 100, 120, 0)
+        self.expect(a, {"123456789abc": ("alice", 100, 120, 0)})
+        for i in range(10):
+            self.tap(a, 100, 120)
+            expect_hits(i * 2 + 1)
+            shared.pointer(200, 100, 1)
+            shared.pointer(200, 100, 0)
+            expect_hits(i * 2 + 2)
+        self.assertEqual(hits, [0, 1] * 10)
+        hits.clear()
+        # The two presses overlap. The original shared pointer must never
+        # have to move away from its button to make another click work.
+        self.move(a, 100, 120, 1)
+        time.sleep(.01)
+        shared.pointer(200, 100, 1)
+        shared.pointer(200, 100, 0)
+        time.sleep(.01)
+        self.move(a, 100, 120, 0)
+        expect_hits(2)
+        self.assertCountEqual(hits, [0, 1])
+        hits.clear()
+        shared.pointer(200, 100, 1)
+        time.sleep(.01)
+        self.tap(a, 100, 120)
+        time.sleep(.01)
+        shared.pointer(200, 100, 0)
+        expect_hits(2)
+        self.assertCountEqual(hits, [0, 1])
+
+        hits.clear()
+        b = self.open("VTM-abc123456789-bob")
+        self.move(b, 200, 120, 0)
+        self.expect(b, {"123456789abc": ("alice", 100, 120, 0), "abc123456789": ("bob", 200, 120, 0)})
+        for i in range(25):
+            self.tap(a, 100, 120)
+            self.tap(b, 200, 120)
+            expect_hits(2 * i + 2)
+        self.assertCountEqual(hits, [0, 1] * 25)
 
     def test_two_applications_receive_clicks_and_drags(self):
         left, right = self.receiver(0), self.receiver(400)

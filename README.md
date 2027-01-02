@@ -189,17 +189,23 @@ and you see its latest position regardless of which user moved it.
 
 ## Using several mice on the same display
 
-Each participant turns on **Independent pointers** in the main window, then opens the
-same display. One click switches all open screens in place. The setting is off initially
+Turn on **Independent pointers** for each user who needs a separate mouse and
+keyboard. Other users can keep the setting off and use the shared VNC pointer.
+One click switches all open screens in place. The setting is off initially
 and is remembered. The built-in viewer handles both H.265 and ordinary VNC on Windows
 and Linux. Turning the option off restores the previous **Show remote cursor** setting.
 
 Your own pointer stays local. The other participants in this mode appear as colored arrows
 with compact name tags. A number appears only for duplicate names. A ring indicates
 a pressed button. **View only** displays these arrows without sending input.
-Ordinary VNC viewers continue to use the original shared mouse and keyboard.
 
-Each interactive viewer has a paired X11 pointer and keyboard. Click a window before
+When two users click controls in the same window, the independent pointer can wait
+up to 100 ms for a competing click to finish. Separate windows still accept
+simultaneous drags. If a button disappears during the wait, the viewer cancels the
+click to avoid activating the window underneath. Reopen connected viewers after
+updating so they start the new input helper. No server installation is needed.
+
+Each interactive independent viewer has a paired X11 pointer and keyboard. Click a window before
 typing. Moving over another window or scrolling leaves the keyboard on the window you
 clicked. Mouse events, keyboard shortcuts and text use the same ordered SSH channel.
 If the remote keyboard layout cannot type a character, the viewer shows a warning.
@@ -349,6 +355,10 @@ disposable X server with Xvfb, xauth, xinput, xdotool and Python 3 with Tk insta
 ```
 VTM_TEST_MPX=1 PYTHONPATH=tests:. xvfb-run -a python3 -m unittest -v test_mpx
 ```
+
+The mixed-mode tests also use a disposable TigerVNC server with TCP disabled.
+Set `VTM_TEST_VNC_SOCKET` to that server's private RFB Unix socket to include them.
+The tests count actual button activations as well as pointer events.
 
 ## Licences
 
