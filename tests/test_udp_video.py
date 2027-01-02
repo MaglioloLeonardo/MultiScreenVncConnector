@@ -22,6 +22,41 @@ OPTIONS = video_window.VideoOptions(102, 6002, "private VNC password", user="vie
 
 
 class Protocol(unittest.TestCase):
+    def test_address_list_is_bounded_and_interleaves_address_families(self):
+        v4, v6 = socket.AF_INET, socket.AF_INET6
+        records = [(family, 0, 0, "", (ip, 0)) for family, ip in (
+            (v6, "::1"), (v6, "::1"), (v6, "::2"), (v6, "::3"), (v4, "127.0.0.1"))]
+        with mock.patch.object(socket, "getaddrinfo", return_value=records):
+            self.assertEqual(list(video._destinations("test")),
+                             [(v6, ("::1", 0)), (v4, ("127.0.0.1", 0)), (v6, ("::2", 0))])
+
+    def test_retries_a_second_address_with_fresh_ssh_session(self):
+        hosts = [(socket.AF_INET6, ("::1", 0, 0, 0)), (socket.AF_INET, ("127.0.0.1", 0))]
+        tried = []
+
+        def start(command, login):
+            remote = mock.Mock(stdin=io.BytesIO(), stdout=io.BytesIO(
+                b"VTM:noipv6\n" if not tried else b"VTM:noffmpeg\n"))
+            remote.messages.return_value = []
+            tried.append(remote)
+            return remote
+
+        with mock.patch.object(video, "_destinations", return_value=hosts), self.assertRaisesRegex(OSError, "FFmpeg"):
+            video.open_stream(OPTIONS, 5902, "dual.test", 320, 180, start)
+        self.assertEqual(len(tried), 2)
+        for remote in tried:
+            remote.close.assert_called_once()
+        self.assertNotEqual(*[r.stdin.getvalue()[-64:] for r in tried])
+
+    def test_blocked_udp_does_not_consume_the_capture_timeout(self):
+        stream = video._Stream(OPTIONS, 5902, "example", 320, 180, None)
+        sock = mock.Mock()
+        sock.recv.side_effect = socket.timeout
+        with mock.patch.object(time, "monotonic", side_effect=[0, 0, 0, 0, 0, 2, 2, 2]), \
+                self.assertRaises(video._PathUnavailable):
+            next(stream._chunks(sock, threading.Event(), mock.Mock(), mock.Mock()))
+        self.assertFalse(stream._reachable)
+
     def test_only_challenged_peer_can_start_capture(self):
         control, media = sender.Cipher(os.urandom(32)), sender.Cipher(os.urandom(32))
         sock = mock.Mock()
@@ -224,7 +259,8 @@ class Loopback(unittest.TestCase):
         root.overrideredirect(True)
         root.geometry("360x300+0+0")
         root.config(background="red")
-        hits = []
+        hits, typed = [], []
+        root.bind("<KeyPress>", lambda event: typed.append(event.keysym))
 
         def activated(event):
             hits.append((event.x, event.y))
@@ -232,6 +268,7 @@ class Loopback(unittest.TestCase):
 
         root.bind("<ButtonRelease-1>", activated)
         root.update()
+        root.focus_force()
         rfb = video_window.RfbInput.__new__(video_window.RfbInput)
         rfb.sock = socket.socket(socket.AF_UNIX)
         self.addCleanup(rfb.close)
@@ -240,9 +277,12 @@ class Loopback(unittest.TestCase):
         rfb.levels = None
         rfb.handshake()
         display = int(os.environ["DISPLAY"].lstrip(":").split(".")[0])
-        opt = video_window.VideoOptions(display, 6004, "", user="tester", backend="udp", media_host="127.0.0.1")
+        managed = int(os.environ.get("VTM_TEST_LOGICAL_DISPLAY", display))
+        port = 5900 + managed if managed != display else 6004
+        opt = video_window.VideoOptions(managed, port, "", user="tester", backend="udp",
+                                        media_host="127.0.0.1", rustdesk=True)
         with mock.patch.object(video_window, "RfbInput", return_value=rfb):
-            w = video_window.VideoWindow(opt, 6004, None, _LocalSSH)
+            w = video_window.VideoWindow(opt, port, None, _LocalSSH)
             w.connect()
         self.addCleanup(w.stream.close)
 
@@ -264,7 +304,14 @@ class Loopback(unittest.TestCase):
                 break
         self.assertEqual(hits, [(100, 120)])
         self.assertGreater(color[2], 170, color)
-        print("Verified RFB input and encrypted UDP video of the same desktop")
+        w.send_key(True, ord("a"))
+        w.send_key(False, ord("a"))
+        end = time.monotonic() + 2
+        while not typed and time.monotonic() < end:
+            root.update()
+            time.sleep(.005)
+        self.assertEqual(typed, ["a"])
+        print(f"Verified RFB click, keyboard and encrypted UDP video on {managed} → X11 :{display}")
 
 
 if __name__ == "__main__":

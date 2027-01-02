@@ -22,6 +22,27 @@ MARKERS = {
 }
 
 
+class _PathUnavailable(OSError):
+    """No authenticated UDP reply from this address. Another address may work."""
+
+
+def _destinations(host):
+    """Try both IP families without trusting a DNS record as proof of reachability."""
+    records = socket.getaddrinfo(host, 0, type=socket.SOCK_DGRAM)
+    by_family = {}
+    for family, _, _, _, address in records:
+        if family in (socket.AF_INET, socket.AF_INET6):
+            by_family.setdefault(family, {})[address] = None
+    if not by_family:
+        raise OSError("The video address has no IPv4 or IPv6 record")
+    # Keep one broken address family from consuming the entire startup budget.
+    queues = [list(addresses)[:2] for addresses in by_family.values()]
+    for i in range(2):
+        for family, addresses in zip(by_family, queues):
+            if i < len(addresses):
+                yield family, addresses[i]
+
+
 def _launch(ipv6, capture):
     # Keep the Windows command line short. The helper and capture command travel
     # on SSH stdin followed by 64 random bytes. The keys never enter Python source.
@@ -99,7 +120,7 @@ class _Stream:
         self.bytes = 0
         self._changed = threading.Condition()
         self._first = self._latest = self._error = self._remote = None
-        self._started = self._closed = False
+        self._started = self._closed = self._reachable = False
         self._thread = threading.Thread(target=self._run, daemon=True, name="VTM UDP video",
                                         args=(options, remote_port, host, width, height, start_remote))
 
@@ -141,22 +162,25 @@ class _Stream:
                                                  options.quality, options.mbit)):
                 raise OSError("Invalid UDP capture parameters")
             capture = video_script(options, remote_port, width, height, udp=True)
-            family, _, _, _, address = socket.getaddrinfo(host, 0, type=socket.SOCK_DGRAM)[0]
-            command, source = _launch(family == socket.AF_INET6, capture)
-            for attempt in range(2):
-                if self._closed:
+            for family, address in _destinations(host):
+                command, source = _launch(family == socket.AF_INET6, capture)
+                for attempt in range(2):
+                    if self._closed:
+                        return
+                    self._owner = self._reason = ""
+                    self.encoder = ""
+                    try:
+                        self._session(start_remote, command, source, family, address, av, width, height)
+                    except _PathUnavailable:
+                        break
+                    except OSError as exc:
+                        if not attempt and not self._started and self._owner and self._owner != self.user \
+                                and self._owner in options.users:
+                            self.user = self._owner
+                            continue
+                        raise OSError(self._reason or str(exc)) from exc
                     return
-                self._owner = self._reason = ""
-                self.encoder = ""
-                try:
-                    self._session(start_remote, command, source, family, address, av, width, height)
-                except OSError as exc:
-                    if not attempt and not self._started and self._owner and self._owner != self.user \
-                            and self._owner in options.users:
-                        self.user = self._owner
-                        continue
-                    raise OSError(self._reason or str(exc)) from exc
-                return
+            raise OSError("No authenticated UDP reply. Check the video address and UDP ports 49020-49059.")
         except ImportError:
             self._error = "UDP video requires PyAV and cryptography on this computer"
         except OSError as exc:
@@ -197,11 +221,20 @@ class _Stream:
             remote.stdin.flush()
             line = remote.stdout.readline(128).strip().decode("ascii", "replace")
             marker, _, number = line.partition(" ")
+            if marker == "VTM:noipv6":
+                raise _PathUnavailable()
             if marker != "VTM:UDP" or not number.isdigit() or int(number) not in PORTS:
                 raise OSError(MARKERS.get(marker, "SSH could not start the UDP sender"))
-            with socket.socket(family, socket.SOCK_DGRAM) as sock:
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
-                sock.connect((address[0], int(number), *address[2:]))
+            try:
+                sock = socket.socket(family, socket.SOCK_DGRAM)
+            except OSError as exc:
+                raise _PathUnavailable() from exc
+            with sock:
+                try:
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
+                    sock.connect((address[0], int(number), *address[2:]))
+                except OSError as exc:
+                    raise _PathUnavailable() from exc
                 decoder = None
                 for unit in _units(self._chunks(sock, ended, control, media)):
                     if unit is None:
@@ -228,19 +261,26 @@ class _Stream:
         token = PROBE
         incoming = _Reorder()
         heartbeat = 0
+        probe_until = time.monotonic() + 1.5
 
         def send(missing=()):
             sock.send(control.seal(token + b"".join(REQUEST.pack(n) for n in missing)))
 
         while not self._closed and not ended.is_set():
-            if time.monotonic() >= heartbeat:
-                send()
-                heartbeat = time.monotonic() + (1 if self._started else 0.15)
-            sock.settimeout(0.005 if incoming.pending else 0.05)
+            if token == PROBE and time.monotonic() >= probe_until:
+                raise _PathUnavailable()
             try:
+                if time.monotonic() >= heartbeat:
+                    send()
+                    heartbeat = time.monotonic() + (1 if self._started else 0.15)
+                sock.settimeout(0.005 if incoming.pending else 0.05)
                 packet = sock.recv(MTU + 1)
             except socket.timeout:
                 pass
+            except OSError as exc:
+                if token == PROBE:
+                    raise _PathUnavailable() from exc
+                raise
             else:
                 seq, data = media.open(packet)
                 if seq < 0:
@@ -248,20 +288,23 @@ class _Stream:
                 self.bytes += len(packet)
                 if seq == 0 and token == PROBE and len(data) == len(PROBE):
                     token = data
+                    self._reachable = True
                     send()
                 elif seq > 0 and token != PROBE:
                     incoming.push(seq, data, time.monotonic())
             yield from incoming.drain(time.monotonic(), send)
 
 
-def open_stream(options, remote_port, host, width, height, start_remote, timeout=8):
+def open_stream(options, remote_port, host, width, height, start_remote, timeout=12):
     """Return a live stream with its first decoded frame retained, or raise OSError."""
     stream = _Stream(options, remote_port, host, width, height, start_remote)
     stream._thread.start()
     try:
         with stream._changed:
             if not stream._changed.wait_for(lambda: stream._started or stream._error, timeout):
-                raise TimeoutError("UDP video timed out. Check the server address and UDP ports 49020-49059")
+                if stream._reachable:
+                    raise TimeoutError("UDP replied but no H.265 frame arrived. Check X11 access and FFmpeg.")
+                raise TimeoutError("The SSH sender or UDP path did not respond in time.")
             if not stream._started:
                 raise OSError(stream._error)
         return stream

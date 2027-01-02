@@ -459,6 +459,8 @@ def check(state):
                     profile.get("x11", int(number))) != (
                     "VTM " + number, PORT, width, height, int(displays(state)[number])):
                 raise ValueError(f"Wrong Wolf profile for {login} :{number}")
+            if profile.get("ssh_video", False) != state.get("ssh_video", False):
+                raise ValueError(f"Wrong Wolf relay setting for {login} :{number}")
             listing = request(address, profile, "applist")
             if {e.text for e in listing.findall("./App/AppTitle")} != expected:
                 raise RuntimeError("Unexpected Wolf apps")
@@ -742,6 +744,9 @@ def main():
     if os.geteuid() != 0:
         raise SystemExit("Run this installer as root on the intended Linux server")
     os.umask(0o077)
+    if args.check and not (ROOT / "state.json").is_file():
+        raise ValueError("VTM Wolf has not been installed. As the desktop owner, run "
+                         "bash server/setup-desktop.sh --rustdesk --autostart and include every --user LOGIN.")
     ROOT.mkdir(mode=0o700, exist_ok=True)
     if ROOT.is_symlink() or ROOT.stat().st_uid != 0 or ROOT.stat().st_mode & 0o022:
         raise ValueError(f"{ROOT} must be a root-owned, protected directory")

@@ -66,8 +66,12 @@ class WolfControl(PointerSession):
                 if marker in (b"VTM:missing", b"VTM:screen"):
                     reason = ("Wolf is not configured on the Linux server" if marker == b"VTM:missing"
                               else f"No Wolf profile for display :{self.options.disp} on this server")
-                    raise OSError(reason + ". Run server/setup-desktop.sh on the host for X11 :2 to :5 "
-                                  "or use server/install.sh for a custom layout. Select Auto to allow VNC.")
+                    args = " --rustdesk" if self.options.rustdesk else ""
+                    raise OSError(reason + ". On the Linux host, the desktop owner must run this from "
+                                  "the extracted server release for X11 :2 to :5:\n\n"
+                                  f"bash server/setup-desktop.sh{args} --autostart\n\n"
+                                  "Include --user LOGIN for each additional trusted user. "
+                                  "Select Auto for automatic VNC fallback.")
                 raise OSError("Wolf could not verify the remote profile. Check the SSH connection and login.")
             remote.stdin.write(payload)
             remote.stdin.flush()

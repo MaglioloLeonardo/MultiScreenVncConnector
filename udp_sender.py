@@ -113,7 +113,12 @@ def run(ipv6, command):
     except ImportError:
         print("VTM:nocrypto")
         return
-    with socket.socket(socket.AF_INET6 if ipv6 else socket.AF_INET, socket.SOCK_DGRAM) as sock:
+    try:
+        sock = socket.socket(socket.AF_INET6 if ipv6 else socket.AF_INET, socket.SOCK_DGRAM)
+    except OSError:
+        print("VTM:noipv6" if ipv6 else "VTM:noport")
+        return
+    with sock:
         if ipv6:
             sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
         for port in PORTS:
