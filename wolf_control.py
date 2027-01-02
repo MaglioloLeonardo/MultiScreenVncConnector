@@ -19,7 +19,7 @@ def bootstrap(options, key):
         "independent" if options.independent_pointers else "shared")
     # Keep secrets out of the command line and stay below Windows' argument
     # size limit. Only the two public Python modules go over the input pipe.
-    ip = options.media_host if options.tailscale else ""
+    ip = (options.service_ip or options.media_host) if options.tailscale else ""
     if options.tailscale and (options.rustdesk or not tailnet.is_ip(ip)):
         raise OSError("Invalid Tailscale video address")
     first = SERVER.read_bytes()

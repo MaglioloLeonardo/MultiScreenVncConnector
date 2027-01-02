@@ -52,6 +52,7 @@ class VideoOptions:
     backend: str = "legacy"
     rustdesk: bool = False
     tailscale: bool = False
+    service_ip: str = ""  # remote bind address when the receiver uses an application-local bridge
 
 
 # ───────────────────────── Command run on the server ─────────────────────────

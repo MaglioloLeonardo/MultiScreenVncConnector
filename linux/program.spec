@@ -11,8 +11,8 @@ SYSTEM = {"libmvec.so.1", "libstdc++.so.6", "libgcc_s.so.1", "libz.so.1", "libfo
           "libbsd.so.0", "libmd.so.0"}
 
 a = Analysis(["../vnc_tunnel_manager.pyw"], pathex=[os.getcwd()],
-             binaries=[("../native/dist/vtm-moonlight", "native/dist")],
-             datas=[("tools", "linux/tools"), ("../tools/*.txt", "tools"),
+             binaries=[("../connector/dist/vtm-network", "connector/dist"), ("../native/dist/vtm-moonlight", "native/dist")],
+             datas=[("../connector/dist/LICENSES.txt", "connector/dist"), ("tools", "linux/tools"), ("../tools/*.txt", "tools"),
               ("../mpx_server.py", "."), ("../wolf_x11.py", "."), ("../udp_sender.py", "."),
               ("../native/dist/*.txt", "native/dist"), ("../native/build/vtm-moonlight-source.zip", "native")],
              hiddenimports=["av", "pygame", "cryptography.hazmat.primitives.ciphers.aead"], excludes=["numpy", "PIL", "system_windows"])

@@ -208,7 +208,8 @@ def open_wolf(options, host, start_remote, post):
     stream = None
     try:
         profile = control.connect()
-        if options.tailscale and (profile.get("ssh_video") is True or profile.get("tailscale_ip", host) != host):
+        target = options.service_ip or host
+        if options.tailscale and (profile.get("ssh_video") is True or profile.get("tailscale_ip", target) != target):
             raise OSError("Wolf is not listening on this Tailscale address. Check the server's "
                           "Tailscale sign-in and the --tailscale setup.")
         if profile.get("ssh_video") is True:

@@ -1,6 +1,7 @@
 {
     "host": "server.example.com",
     "tailscale_host": "",
+    "tailscale_enroll": true,
     "media_host": "",
     "ssh_port": 22,
     "users": ["anna", "bob"],

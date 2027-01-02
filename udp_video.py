@@ -166,7 +166,7 @@ class _Stream:
                 raise OSError("Invalid UDP capture parameters")
             capture = video_script(options, remote_port, width, height, udp=True)
             for family, address in _destinations(host):
-                command, source = _launch(family == socket.AF_INET6, capture, host if options.tailscale else "")
+                command, source = _launch(family == socket.AF_INET6, capture, (options.service_ip or host) if options.tailscale else "")
                 for attempt in range(2):
                     if self._closed:
                         return

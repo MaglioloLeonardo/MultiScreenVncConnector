@@ -1,12 +1,12 @@
 # VNC Tunnel Manager
 
-**4.0.0** streams Linux X11 desktops to Windows and Linux. Manager displays
+**4.1.0** streams Linux X11 desktops to Windows and Linux. Manager displays
 `102`–`105` can show X11 `:2`–`:5` or a custom set of desktops.
 Multiple viewers can work on the same applications with shared or independent input.
 
 Download the [Windows x64 client](https://github.com/MaglioloLeonardo/MultiScreenVncConnector/releases/latest/download/VNC.Tunnel.Manager.exe)
 or the [Linux x64 client](https://github.com/MaglioloLeonardo/MultiScreenVncConnector/releases/latest/download/vnc-tunnel-manager).
-Each portable file includes the Moonlight receiver, HEVC decoder, SSH client, UDP support
+Each portable file includes the Moonlight receiver, HEVC decoder, SSH client, built-in Tailscale, UDP support
 and viewer. You do not need a separate Moonlight application or a GitHub token.
 Keep the connection file private and separate from the download.
 
@@ -14,13 +14,15 @@ Keep the connection file private and separate from the download.
    a separate SSH login and set up only the screens everyone in the group can access.
    For existing desktops `:2`–`:5`, the [optional boot service](server/README.md#start-wolf-after-the-desktops-at-every-boot)
    waits for all four authenticated displays before starting Wolf.
-2. Install [Tailscale](https://tailscale.com/download) on each PC and sign in to a network
-   that can reach the display host. Use your saved settings or load `connection.json`.
-   In **Tailscale…**, choose the server device once and click **Save**.
-   If a name already matches, leave **Automatic** selected.
-3. Leave **RustDesk backup** checked if you have the server's RustDesk ID.
-   Select **Auto** and click **Open screen**. Verify the SSH fingerprint on first use.
-   The row shows the active video route and the names of connected users.
+2. If the administrator has set up [server registration](server/README.md#register-the-built-in-client),
+   import your own connection file under **Required programs…**. Enter your SSH
+   and RustDesk passwords when prompted. For an existing 4.0 profile, open
+   **Tailscale…**, select **Use built-in Tailscale with server registration** and save.
+   Alternatively, sign in with the system [Tailscale](https://tailscale.com/download)
+   client and select a device under **Tailscale…**.
+3. Keep **RustDesk backup** checked for first registration and recovery. Select
+   **Auto** and click **Open screen**. Verify the SSH fingerprint with the server
+   administrator. The row shows the active video route and connected users.
 
 | Available connection | Auto video order |
 | --- | --- |
@@ -29,8 +31,7 @@ Keep the connection file private and separate from the download.
 | Direct LAN or VPN with no RustDesk backup | Wolf · UDP → VNC · UDP → VNC · SSH |
 
 The [VNC UDP fallback](server/UDP.md) uses authenticated H.265 packets. A blocked video
-port keeps controls and fallback video on the existing SSH connection. RustDesk only
-starts if Tailscale cannot reach the SSH service and the backup is configured.
+port keeps controls and fallback video on the existing SSH connection. VTM can use RustDesk to reach SSH for first registration or if the VPN is unavailable.
 Client updates leave the server services, firewall and desktops alone.
 
 ## GitHub updates
@@ -69,12 +70,32 @@ what is inside, with the passwords encrypted, so then you can delete the file or
 
 If the address or a password changes, load the new file from **Required programs…**, under "The server's data".
 
-This is what it looks like (`connection.example.json`):
+For VTM 4.1, give each person a profile like this. Use the actual SSH port on the
+display server. The first import prompts for the passwords locally.
+
+```json
+{
+    "host": "server.example.com",
+    "ssh_port": 22,
+    "users": ["anna"],
+    "rustdesk_id": "123456789",
+    "ask_passwords": true,
+    "tailscale_enroll": true
+}
+```
+
+With `ask_passwords` enabled, VTM ignores password fields in the file. The
+imported profile uses the normal [Windows](#starting-on-windows) or
+[Linux](#starting-on-linux) credential storage. Keep the profile private.
+Leave out `tailscale_enroll` to keep the 4.0 system VPN behavior.
+
+The older format with passwords is also supported (`connection.example.json`).
 
 ```json
 {
     "host": "server.example.com",
     "tailscale_host": "",
+    "tailscale_enroll": true,
     "media_host": "",
     "ssh_port": 22,
     "users": ["anna", "bob"],
@@ -92,7 +113,7 @@ This is what it looks like (`connection.example.json`):
 - `password`: every user starts with this one. Its first 8 characters are also the VNC password of the displays.
 - `rustdesk_id`: empty, or left out, to do without RustDesk. Its password is not the SSH one.
 
-**Whoever has this file can enter the server.** Git ignores it: do not add it to the repository, and do not send it
+**A file containing passwords can grant access to the server.** Git ignores it: do not add it to the repository, and do not send it
 together with the program.
 
 ## Starting on Windows
@@ -104,7 +125,7 @@ it on another PC, copy it there with the file of the server's data.
 |---|---|
 | Python, PyAV, pygame-ce | Not needed: they are inside the exe |
 | plink (PuTTY) | Inside the exe; if the PC has a newer one, that one is used |
-| Tailscale | Install the network client once. VTM uses the signed-in system service |
+| Tailscale | Built in for registered connections. The system client is optional |
 | RustDesk | Inside the exe, nothing to install. **Required programs…** also says whether you are signed in |
 | TightVNC Viewer | Optional for standard VNC with the toolbar and both pointer options off and the default shortcut. If absent, the built-in viewer handles this mode too |
 
@@ -115,7 +136,7 @@ The first time, Windows may show "Windows protected your PC", because the exe ha
 
 The file is **`vnc-tunnel-manager`**, for 64-bit Intel and AMD PCs with Ubuntu 22.04, Linux Mint 21, Debian 12 or
 later. It also starts on Fedora 43. Plink, RustDesk and the viewer are bundled.
-The Tailscale network service is installed separately on both operating systems.
+Built-in Tailscale needs no system installation on the viewing PC.
 
 After copying it to a PC, allow it to run, once. From a terminal in its folder:
 
@@ -304,7 +325,26 @@ sending the password.
 
 ## How SSH reaches the server
 
-### Tailscale first
+### Built-in Tailscale
+
+VTM starts a private [tsnet](https://pkg.go.dev/tailscale.com/tsnet) node for
+the application. An existing system VPN can still work independently. If the
+system VPN already reaches the server, VTM can use it without registration.
+Otherwise the first verified SSH connection obtains a single-use key from
+the [registration service](server/README.md#register-the-built-in-client).
+No Google login, OAuth secret or reusable VPN key is distributed to viewers.
+
+VTM stores private node state under `devices/` in its data directory, separately
+for each server, SSH fingerprint and login. Keep that directory private. All four
+displays share the node. **Tailscale…** shows its name when connected. Use
+**Check path** to distinguish direct UDP from a relay. Restarting VTM reuses
+the node. A failed restore falls back without requesting a new key.
+If your network requires device approval, ask the administrator to approve
+the new `vtm-…` machine and retry. The log shows registration failures.
+Source installations fetch the matching network helper from the GitHub release
+on first use and check its SHA-256 digest. The portable builds include it.
+
+### System Tailscale
 
 Open **Tailscale…**. **Download** opens the official installer page if the service
 is missing. **Connect** requests a normal sign-in through the installed client.
@@ -411,7 +451,9 @@ Portable downloads include the receiver and Python libraries for offline use.
 
 Follow [native build prerequisites](native/BUILD.md) first. Both packaging scripts
 build and test the pinned Moonlight receiver, then include it, the notices, its
-corresponding source archive and the SSH helpers. Use a clean checkout.
+corresponding source archive and the SSH helpers. Use a clean checkout with Go 1.21 or newer on PATH. The packaging scripts
+run `python connector/build.py` with Go 1.27.4 and verify the pinned modules.
+Run `cd connector && go test ./...` to exercise two local nodes and a restart.
 
 ### Windows x64
 
@@ -430,7 +472,7 @@ Build on Ubuntu 22.04 for compatibility with newer systems.
 ```sh
 sudo apt install python3-venv python3-tk libpython3.10 binutils build-essential cmake git libssl-dev libexpat1-dev
 sh linux/build.sh
-./vnc-tunnel-manager --check-install 3.0.2
+./vnc-tunnel-manager --check-install 4.1.0
 ```
 
 The build uses `linux/tools`. To rebuild plink from PuTTY source see `linux/build_plink.sh`.
@@ -443,6 +485,7 @@ GitHub release tagged `vVERSION` with these filenames.
 
 * `VNC.Tunnel.Manager.exe` and `vnc-tunnel-manager`
 * `vtm-moonlight.exe` and `vtm-moonlight-linux-x64` from `native/dist`
+* `vtm-network.exe` and `vtm-network-linux-x64` from `connector/dist` with the platform license notices
 * `native/build/vtm-moonlight-source.zip` and the platform license notices
 * The server files under `server/` and checksums for the release assets
 

@@ -43,7 +43,7 @@ can still start. The timer checks for a new VPN address approximately every
 45 seconds. A new address triggers a gateway restart after all desktops are ready.
 An unchanged address leaves active sessions alone.
 
-Give each client access to the host through your tailnet or
+For viewers with their own Tailscale login, grant access through your tailnet or
 [share the machine](https://tailscale.com/docs/features/sharing) with another Tailscale user.
 Limit access to the TCP and UDP ports below for trusted devices. For encrypted
 [VNC video](UDP.md) also permit UDP 49020–49059 within the VPN. No public router
@@ -51,6 +51,56 @@ port forwarding is needed. The program does not change Tailscale access rules.
 Select the server once in **Tailscale…** on the Windows or Linux client. Leave
 **RustDesk backup** and **Auto** selected. **Check path** reports the current
 VPN path. Use the actual video route shown below each display to check UDP playback.
+
+## Register the built-in client
+
+For VTM 4.1 viewers who do not have a Tailscale account, keep the server on
+Tailscale as above. Each viewer needs a trusted SSH login with a Wolf profile.
+Provide a reachable SSH route for the first connection, usually RustDesk with
+TCP tunneling enabled. The server needs systemd with LoadCredential, Python 3,
+OpenSSH, the `ip` command and outbound HTTPS to the Tailscale API.
+
+1. As the desktop owner run `bash server/setup-enrollment.sh --plan --user ben --ssh-port 22`.
+   Use your actual OpenSSH port. The owner is included automatically. Add
+   `--user LOGIN` for every additional authorized account.
+2. Merge the printed rule and tag owner into the [access policy](https://console.tailscale.com/admin/acls).
+   Confirm that `tag:vtm-client` can reach only this server and the listed ports.
+   Grants and ACLs are additive. A wildcard allow-all rule may still authorize
+   other destinations. Review effective access before enabling registration.
+3. Create an [OAuth client](https://tailscale.com/docs/features/oauth-clients)
+   with **Auth Keys** write only, restricted to `tag:vtm-client`.
+4. Run the same command without `--plan`. Confirm with `ALLOW` after reviewing
+   access. Paste the client ID and secret only at the two hidden local prompts.
+   Setup checks the token exchange and each account's socket permissions.
+   It leaves Wolf and existing connections running.
+5. Give each viewer a [password-free profile](../README.md#built-in-tailscale)
+   and the SSH fingerprint through a trusted channel. The viewer imports it
+   once, supplies their own credentials and verifies the fingerprint. If you
+   require device approval, approve the new `vtm-…` node before use.
+
+The local systemd socket starts at boot. Its service checks the caller's kernel
+UID against the approved account name, UID and Wolf profile. The OAuth file is
+root-only at `/etc/vtm-enroll/oauth.json`. The service reads a private systemd
+credential and opens no network listener. An authorized account can request
+a fresh single-use key for the fixed tag once per 30 seconds. An unused key
+expires in ten minutes. The key travels over verified SSH directly to VTM.
+The [tagged service node](https://tailscale.com/docs/features/tags) persists
+across restarts according to your tailnet policy. No key is stored in the JSON
+profile. The service grants no access to the viewing PC from the tailnet.
+
+Check setup as each authorized login with
+`/usr/bin/python3 -I /etc/vtm-enroll/enrollment.py --check`. A successful probe
+prints `VTM:ready` and the server VPN address without issuing a key. Check
+`systemctl status vtm-enroll.socket vtm-enroll.service` for startup failures.
+
+To change the account list, rerun setup as the owner with `--reuse` and the
+complete desired list of additional logins. To rotate the OAuth credential,
+omit `--reuse`. To revoke access, remove registration rights and SSH access,
+remove that user's VTM nodes in the Tailscale console and revoke any other
+shared access. To stop all new registrations run
+`sudo systemctl disable --now vtm-enroll.socket` and
+`sudo systemctl stop vtm-enroll.service`. Existing devices remain registered
+until revoked. Revoke the OAuth credential in Tailscale when retiring the service.
 
 ## Use Wolf through RustDesk
 

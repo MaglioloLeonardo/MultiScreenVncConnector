@@ -59,6 +59,7 @@ class Desktop(unittest.TestCase):
 
         user = pwd.getpwuid(os.getuid()).pw_name
         vpn = os.environ.get("VTM_TEST_TAIL_IP", "")
+        bridge = os.environ.get("VTM_TEST_BRIDGE_IP", "")
         os.environ.update(DISPLAY=f":{actual}", XAUTHORITY=f"/etc/vtm-wolf/users/{user}/Xauthority")
         root = tk.Tk(screenName=f":{actual}")
         self.addCleanup(root.destroy)
@@ -76,9 +77,9 @@ class Desktop(unittest.TestCase):
             with self.subTest(independent=independent):
                 opt = VideoOptions(number, number + 5900, "", user=user, independent_pointers=independent,
                                    rustdesk=os.environ.get("VTM_TEST_RELAY") == "1",
-                                   tailscale=bool(vpn), media_host=vpn)
+                                   tailscale=bool(vpn), media_host=bridge or vpn, service_ip=vpn if bridge else "")
                 events = queue.Queue()
-                ctrl, stream, frame = wolf.open_wolf(opt, vpn or "127.0.0.1", LocalRemote,
+                ctrl, stream, frame = wolf.open_wolf(opt, bridge or vpn or "127.0.0.1", LocalRemote,
                                                       lambda *msg: events.put(msg))
                 try:
                     self.assertTrue(ctrl.ready)

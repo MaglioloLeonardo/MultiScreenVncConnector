@@ -29,6 +29,7 @@ else:
     import system_linux as system
 import presence
 import tailnet
+import vtm_network
 import client_runtime as media
 import viewer_controls as controls
 import updater
@@ -66,6 +67,8 @@ class Server:
 
     tailscale_host: str = ""       # optional Tailscale IPv4, device name or MagicDNS name
 
+    tailscale_enroll: bool = False  # opt in to an application-scoped Tailscale service
+
     # The two passwords, and whose they are for `system.encrypt`: a user cannot have these names.
     SECRETS = (("password", "the server"), ("rustdesk_password", "RustDesk on the server"))
 
@@ -88,6 +91,7 @@ class Server:
         users = tuple(users) if isinstance(users, list) else ()
         wrong = [key for key, right in (
             ("host", HOST_NAME.fullmatch(host)),
+            ("tailscale_enroll", isinstance(data.get("tailscale_enroll", False), bool)),
             ("tailscale_host", not data.get("tailscale_host") or tailnet.valid(text("tailscale_host").strip())),
             ("media_host", not data.get("media_host") or HOST_NAME.fullmatch(text("media_host").strip())),
             ("ssh_port", re.fullmatch(r"[0-9]{1,5}", port) and 0 < int(port) < 65536),
@@ -100,10 +104,10 @@ class Server:
         if wrong:
             raise ValueError(f"In the file with the server's data, this is missing or wrong: {', '.join(wrong)}.")
         return cls(host, int(port), users, text("password"), number, text("rustdesk_password"),
-                   text("media_host").strip(), text("tailscale_host").strip())
+                   text("media_host").strip(), text("tailscale_host").strip(), data.get("tailscale_enroll", False))
 
     @classmethod
-    def read(cls, path: str | Path) -> "Server":
+    def read(cls, path: str | Path, ask=None) -> "Server":
         """The content of the JSON file. Raises ValueError as `checked` does."""
         try:
             data = json.loads(Path(path).read_text(encoding="utf-8-sig"))      # Notepad may add a mark at the start
@@ -113,6 +117,17 @@ class Server:
             raise ValueError(f"The file is damaged: there is a mistake in line {exc.lineno}.") from exc
         except ValueError as exc:
             raise ValueError("This is not the file with the server's data.") from exc
+        if isinstance(data, dict) and data.get("ask_passwords") is True and ask:
+            # Validate the target before asking for any credential. A shared
+            # profile may contain only addresses and the intended login.
+            preview = cls.checked({**data, "password": "pending", "rustdesk_password": "pending"})
+            for field, title in (("password", "SSH"), ("rustdesk_password", "RustDesk")):
+                if field == "rustdesk_password" and not preview.rustdesk_id:
+                    continue
+                value = ask(title, preview)
+                if not value:
+                    raise ValueError("Connection import cancelled.")
+                data[field] = value
         return cls.checked(data)
 
     def take(self, other: "Server") -> None:
@@ -771,6 +786,7 @@ class Route:
         self.settings = None
         self._tail_cache = None
         self._tail_until = 0.0
+        self.network = vtm_network.Network(job)
         self.rustdesk = RustDesk(job)
         self.use_rustdesk = False
         self.signing_in = False
@@ -792,14 +808,60 @@ class Route:
                 told = True
                 say("Waiting for you to finish signing in to RustDesk")
         try:
-            address = (self._backup if backup else self._find)(stopped, say, log)
             if isinstance(who, Session):
-                who.tailscale = not backup and address == self._tail_cache
+                who.tailscale, who.service_ip = False, ""
+            use_service = (not backup and SERVER.tailscale_enroll and isinstance(who, Session)
+                           and who._host_key())
+            if use_service:
+                address = self._service_address(who, stopped, say, log)
+            else:
+                address = (self._backup if backup else self._find)(stopped, say, log)
+            if isinstance(who, Session):
+                who.tailscale = bool(who.service_ip) or (not backup and address == self._tail_cache)
             if address in [("127.0.0.1", port) for port in self.rustdesk.ports]:
                 self._inside.add(who)
             return address
         finally:
             self._turn.release()
+
+    def _service_address(self, who, stopped, say, log):
+        """Under the route lock, restore once or bootstrap over the pinned backup."""
+        pin, login = who._host_key(), who._login()
+        owner = vtm_network.identity(host_id(), pin, login[0])
+
+        def connect(link):
+            if stopped():
+                raise RouteError("stopped", "")
+            if ssh_answer(link.host, link.port, 5, lambda _: not stopped()) != "ssh":
+                raise vtm_network.NetworkError("The VTM network is up but SSH is unreachable. Check the port and grants.")
+            who.service_ip = link.target
+            log("using built-in Tailscale for SSH and media")
+            return link.host, link.port
+
+        try:
+            restored = self.network.open(owner, SERVER.ssh_port, stopped, say)
+            if restored:
+                return connect(restored)
+        except vtm_network.NetworkError as exc:
+            log(str(exc))
+            # A revoked or unavailable service must not silently get another key.
+            return self._find(stopped, say, log)
+        address = self._find(stopped, say, log)
+        if address == self._tail_cache or stopped():
+            return address
+        try:
+            link = self.network.open(owner, SERVER.ssh_port, stopped, say,
+                                     lambda: who.register_service(address, login, pin))
+            if link:
+                result = connect(link)
+                if self.rustdesk.ours() and not self._inside:
+                    self.rustdesk.stop()
+                return result
+        except vtm_network.NetworkError as exc:
+            log(str(exc) + " Keeping the fallback route.")
+        if stopped():
+            raise RouteError("stopped", "")
+        return address
 
     def leave(self, who) -> None:
         self._inside.discard(who)
@@ -1116,7 +1178,7 @@ class Session:
     def __init__(self, disp, plink, host_key, auto_reconnect, post, job, previous=None, route=None,
                  login=lambda: (SERVER.users[0], SERVER.password)):
         self.disp, self.port, self.plink = disp, port_for(disp), plink
-        self.tailscale = False
+        self.tailscale, self.service_ip = False, ""
         self.endpoint = SERVER.host, SERVER.ssh_port       # where plink connects: it depends on the route
         self._host_key, self._auto_reconnect, self._login = host_key, auto_reconnect, login
         self._post_raw, self._job, self._previous, self._route = post, job, previous, route
@@ -1211,9 +1273,48 @@ class Session:
                     return self._connect(PlinkOutput(self.port))
             return failure, output, duration
         except RouteError as exc:
-            return exc.failure, output, 0
+            return exc.failure, getattr(exc, "output", output), 0
         finally:
             self._route.leave(self)
+
+    def register_service(self, address, login, pin):
+        """Use a separate non-interactive SSH channel. Never log the reply."""
+        if not pin or pin != self._host_key() or login != self._login() or self.stopped():
+            raise RouteError("stopped", "")
+        path = write_password_file(self.plink, login[1])
+        if not path:
+            raise vtm_network.NetworkError("Registration requires Plink 0.77 or later.")
+        try:
+            cmd = ssh_command(self.plink, *address, pin, login, path, "-T", "-v")
+            with subprocess.Popen([*cmd, vtm_network.COMMAND], stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, **system.POPEN) as proc:
+                self._job.add(proc)
+                deadline = time.monotonic() + 27
+                while not self.stopped() and time.monotonic() < deadline:
+                    try:
+                        reply, errors = proc.communicate(timeout=.2)
+                        break
+                    except subprocess.TimeoutExpired:
+                        continue
+                else:
+                    proc.kill()
+                    proc.communicate()
+                    if self.stopped():
+                        raise RouteError("stopped", "")
+                    raise vtm_network.NetworkError("Registration over SSH timed out.")
+                if proc.returncode:
+                    output = PlinkOutput(0)
+                    for line in errors.decode("utf-8", "replace").splitlines():
+                        output.feed(line)
+                    failure = output.verdict()
+                    if failure.code in ("key_changed", "key_unknown", "auth", "crypto"):
+                        error = RouteError(failure.code, failure.message)
+                        error.output = output
+                        raise error
+                    raise vtm_network.NetworkError("Registration unavailable. Check server/setup-enrollment.sh.")
+                return vtm_network.parse_reply(reply)
+        finally:
+            forget_password_file(path)
 
     def _connect(self, output: PlinkOutput) -> tuple[Failure, PlinkOutput, float]:
         login = self._login()
@@ -1436,7 +1537,11 @@ def run_video(options: dict) -> int:
     failures = []
     transport = options.get("transport", "auto")
     rustdesk = options.get("rustdesk", False)
-    via_tail = not rustdesk and options.get("tailscale") is True and tailnet.is_ip(options.get("host"))
+    service_ip = options.get("service_ip", "")
+    if not tailnet.is_ip(service_ip) or not re.fullmatch(r"127(?:\.[0-9]{1,3}){3}", options.get("host", "")):
+        service_ip = ""
+    via_tail = (not rustdesk and options.get("tailscale") is True
+                and (bool(service_ip) or tailnet.is_ip(options.get("host"))))
     routes = deque(media.routes(transport, compressed, rustdesk))
     udp_failed = False
     while routes:
@@ -1452,7 +1557,7 @@ def run_video(options: dict) -> int:
                 compressed or options["fit"], show_remote_cursor=options.get("show_remote_cursor", False),
                 independent_pointers=options.get("independent_pointers", False), icon=icon_parts(COLORS),
                 settings=options["settings"], media_host=options["host"] if via_tail else SERVER.media_host or SERVER.host,
-                backend=backend, rustdesk=rustdesk, tailscale=via_tail)
+                backend=backend, rustdesk=rustdesk, tailscale=via_tail, service_ip=service_ip if via_tail else "")
 
             def connected():
                 label = "udp-fallback" if backend == "legacy" and udp_failed else backend
@@ -2371,14 +2476,16 @@ class TunnelManagerApp:
             row=8, column=2, sticky="e")
         make_modal(dialog)
 
-    def _choose_tailnet(self, value):
+    def _choose_tailnet(self, value, enroll=None):
         if not SERVER.host:
             raise ValueError("Choose a connection file in Required programs first.")
         if value and not tailnet.valid(value):
             raise ValueError("Choose a Tailscale device, its IPv4 address or its MagicDNS name.")
-        if value != SERVER.tailscale_host:
-            SERVER.tailscale_host = value
-            self._save("server", {**self.settings["server"], "tailscale_host": value})
+        if enroll is None:
+            enroll = SERVER.tailscale_enroll
+        if value != SERVER.tailscale_host or enroll != SERVER.tailscale_enroll:
+            SERVER.tailscale_host, SERVER.tailscale_enroll = value, enroll
+            self._save("server", {**self.settings["server"], "tailscale_host": value, "tailscale_enroll": enroll})
         self.route.forget()
         self._reconnect()
         self.render()
@@ -2409,12 +2516,39 @@ class TunnelManagerApp:
                            text="Choose once for all four displays. Automatic uses a matching device name "
                                 "or learns the server address over verified SSH. Sign-in stays with Tailscale.")
         detail.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(0, px(16)))
+        enroll = tk.BooleanVar(dialog, value=SERVER.tailscale_enroll)
+        service_switch = ttk.Checkbutton(box, text="Use built-in Tailscale with server registration",
+                                         variable=enroll, command=lambda: run(False))
+        service_switch.grid(row=5, column=0, columnspan=3, sticky="w")
+        ttk.Label(box, style="Muted.TLabel", wraplength=px(490),
+                  text="No personal Tailscale login needed. The first connection uses verified SSH "
+                       "to register the VTM service. Your system VPN stays separate.").grid(
+            row=6, column=0, columnspan=3, sticky="ew", pady=(px(4), px(14)))
         joining = False
         current = None
         results = queue.Queue()
+        network = self.route.network
 
         def run(join):
             nonlocal joining
+            if enroll.get():
+                target.configure(state="disabled")
+                live = network.link and network.proc and network.proc.poll() is None
+                connect.configure(text="Check path", state="normal" if live else "disabled")
+                if not live:
+                    info.configure(text="The built-in connection starts when you open a tunnel. "
+                                        "Keep RustDesk backup enabled for first registration.")
+                elif not join:
+                    info.configure(text=f"Built-in service {network.service_name} connected to {network.link.target}.")
+                else:
+                    refresh.configure(state="disabled")
+                    connect.configure(state="disabled")
+                    service_switch.configure(state="disabled")
+                    info.configure(text="Checking built-in Tailscale…")
+                    threading.Thread(target=lambda: results.put(network.path_check()), daemon=True).start()
+                    dialog.after(75, receive)
+                return
+            target.configure(state="normal")
             checking = join and current and current.state == "Running"
             value = target.get().strip()
             address = ""
@@ -2425,6 +2559,7 @@ class TunnelManagerApp:
                     info.configure(text="Choose a device in your Tailscale network first.")
                     return
             join = join and not checking
+            service_switch.configure(state="disabled")
             if join:
                 joining = True
                 self.route.forget()
@@ -2452,6 +2587,7 @@ class TunnelManagerApp:
                 return
             refresh.configure(state="normal")
             connect.configure(state="normal")
+            service_switch.configure(state="normal")
             if isinstance(status, str):
                 info.configure(text=status)
                 return
@@ -2485,15 +2621,15 @@ class TunnelManagerApp:
         def save():
             value = target.get().strip()
             try:
-                self._choose_tailnet(choices.get(value, value))
+                self._choose_tailnet(choices.get(value, value), enroll.get())
             except ValueError as exc:
                 messagebox.showerror("Tailscale", str(exc), parent=dialog)
                 return
             dialog.destroy()
 
-        ttk.Button(box, text="Cancel", command=dialog.destroy).grid(row=5, column=0, sticky="w")
+        ttk.Button(box, text="Cancel", command=dialog.destroy).grid(row=7, column=0, sticky="w")
         title = "Save and reconnect" if any(self.is_active(d) for d in DISPLAYS) else "Save"
-        ttk.Button(box, text=title, style="Action.TButton", command=save).grid(row=5, column=1, columnspan=2, sticky="e")
+        ttk.Button(box, text=title, style="Action.TButton", command=save).grid(row=7, column=1, columnspan=2, sticky="e")
         dialog.bind("<Escape>", lambda _: dialog.destroy())
         make_modal(dialog)
         run(False)
@@ -2639,11 +2775,24 @@ class TunnelManagerApp:
                 self._start_screen(disp, screen)
 
     # ── the server's data ──
+    def import_profile(self, path, parent):
+        def ask(title, server):
+            who = server.users[0] if title == "SSH" else server.rustdesk_id
+            return simpledialog.askstring("Import connection",
+                                          f"{title} password for {who} on {server.host}\n"
+                                          "Only continue if you trust this connection file.",
+                                          show="*", parent=parent)
+
+        found = Server.read(path, ask)
+        self.use_server(found)
+        if found.tailscale_enroll and len(found.users) == 1 and self.settings.user() != found.users[0]:
+            self.use_user(found.users[0])
+
     def _find_server(self) -> None:
         """Remembered from last time or, if not, in a file next to the program."""
         if not SERVER.recall(self.settings["server"]) and not SERVER.host and CONNECTION_FILE.is_file():
             try:
-                self.use_server(Server.read(CONNECTION_FILE))
+                self.import_profile(CONNECTION_FILE, self.master)
             except ValueError as exc:
                 self.log(f"{CONNECTION_FILE.name}: {exc}")
         self.render()
@@ -3316,7 +3465,9 @@ class TunnelManagerApp:
                         return
                     host, port = self.sessions[disp].endpoint
                     options["tailscale"] = getattr(self.sessions[disp], "tailscale", False) is True
-                    options["rustdesk"] = bool(SERVER.rustdesk_id and host == "127.0.0.1" and
+                    if options["tailscale"]:
+                        options["service_ip"] = self.sessions[disp].service_ip
+                    options["rustdesk"] = bool(not options["tailscale"] and SERVER.rustdesk_id and host == "127.0.0.1" and
                                                (settings["use_rustdesk"] or port == RUSTDESK_MANUAL_PORT
                                                 or (host, port) != (SERVER.host, SERVER.ssh_port)))
                     options.update(plink=self.sessions[disp].plink, host=host, port=port,
@@ -3615,6 +3766,7 @@ class TunnelManagerApp:
             if thread:
                 thread.join(2)
         self.route.rustdesk.stop()
+        self.route.network.close()
         self.master.destroy()
 
 
@@ -3808,7 +3960,7 @@ class SetupWindow(tk.Toplevel):
         if not path:
             return
         try:
-            self.app.use_server(Server.read(path))
+            self.app.import_profile(path, self)
         except ValueError as exc:
             messagebox.showerror("The server's data", str(exc), parent=self)
         self.refresh()
@@ -3902,6 +4054,7 @@ def main() -> None:
                 AESGCM.generate_key(256)
                 av.Codec("hevc", "r")
                 subprocess.run([wolf_stream.receiver(), "--check"], timeout=8, check=True, **system.POPEN)
+                subprocess.run([vtm_network.executable(), "--check"], timeout=10, check=True, **system.POPEN)
                 if not (TOOLS_DIR / PLINK.exe).is_file() or not (
                         TOOLS_DIR / system.RUSTDESK_ARCHIVE.format(RUSTDESK_VERSION)).is_file():
                     sys.exit(1)

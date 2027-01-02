@@ -22,6 +22,7 @@ fi
 
 cd "$sources"
 python3 native/build.py
+python3 connector/build.py
 "$work/venv/bin/pyinstaller" --noconfirm --clean \
     --log-level WARN --workpath "$work/build" --distpath "$work/dist" linux/program.spec
 install -m 755 "$work/dist/vnc-tunnel-manager" "$output"
