@@ -69,6 +69,9 @@ class WindowsLaunch(unittest.TestCase):
             self.assertEqual(options["vnc_port"], 6002)
             win.settings.data["show_remote_cursor"] = False
             win._start_screen(102)
+            self.assertEqual(start.call_args.args[0][-2], "--video")
+            win.settings.data["controls"]["enabled"] = False
+            win._start_screen(102)
             cmd = start.call_args.args[0]
             self.assertEqual(cmd[0], "tvnviewer.exe")
             self.assertIn("-port=6002", cmd)

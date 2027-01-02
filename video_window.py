@@ -22,6 +22,7 @@ from dataclasses import dataclass
 
 from cursor_overlay import CursorOverlay
 from pointer_session import PointerSession
+from viewer_controls import Toolbar, matches_key
 
 FPS = 30                # frames per second
 KEY_SECONDS = 10        # time between complete frames; 0 = all complete, much more bandwidth
@@ -50,6 +51,7 @@ class VideoOptions:
     icon: tuple = ()    # of the window, 32 by 32: colours and corners of its rectangles
     show_remote_cursor: bool = False
     independent_pointers: bool = False
+    settings: str = ""    # preferences shared with the manager
 
 
 # ───────────────────────── Command run on the server ─────────────────────────
@@ -385,6 +387,11 @@ class VideoWindow:
         self.down = {}              # pressed keys: scancode -> keysym
         self.last_clip = None
         self.full = options.fullscreen
+        self.toolbar = Toolbar(self.pg, options.settings, options.disp)
+        self.shortcut_down = None
+        self.local_cursor = None
+        self.windowed = None
+        self.redraw_controls = False
         self.view = (0, 0, 1, 1)    # area of the video, relative to the window
         self.cursor = None          # the last one received from the server
         self.events: queue.Queue = queue.Queue()
@@ -407,7 +414,11 @@ class VideoWindow:
             self.font = pg.font.Font(None, 24)
             self.label_font = pg.font.Font(None, 18)
             self.set_icon()
+            start_full = self.full
+            self.full = False
             self.open_window()
+            if start_full:
+                self.toggle_fullscreen()
             pg.key.set_repeat(400, 33)
             pg.key.start_text_input()
             if not self.options.images:
@@ -462,6 +473,59 @@ class VideoWindow:
                 pg.event.pump()
                 self.screen = pg.display.set_mode(size, pg.RESIZABLE)
         self.set_title()
+
+    def toggle_fullscreen(self):
+        pg = self.pg
+        self.release_keys()
+        self.toolbar.cancel()
+        if not self.full:
+            self.windowed = (self.screen.get_size(), pg.display.get_window_position())
+        # SDL's desktop fullscreen uses the monitor containing the existing
+        # window and keeps its normal geometry, even for negative coordinates.
+        try:
+            window = pg.Window.from_display_module()
+            if self.full:
+                window.set_windowed()
+                if self.windowed:
+                    size, pos = self.windowed
+                    if window.size != size:
+                        window.size = size
+                    if window.position != pos:
+                        window.position = pos
+            else:
+                window.set_fullscreen(desktop=True)
+            self.full = not self.full
+            pg.event.pump()
+            self.screen = pg.display.get_surface()
+        except (AttributeError, pg.error):
+            self.full = not pg.display.is_fullscreen()
+            if self.windowed and not self.full:
+                size, pos = self.windowed
+                self.screen = pg.display.set_mode(size, pg.RESIZABLE)
+                pg.display.set_window_position(pos)
+            else:
+                self.open_window()
+        self.redraw_controls = True
+
+    def control_cursor(self, active):
+        # A VNC server may hide the local cursor. The controls must always
+        # have a visible pointer, including while dragging outside the bar.
+        pg = self.pg
+        if active and self.local_cursor is None:
+            self.local_cursor = (pg.mouse.get_visible(), pg.mouse.get_cursor())
+            pg.mouse.set_visible(True)
+            try:
+                pg.mouse.set_cursor(pg.SYSTEM_CURSOR_ARROW)
+            except pg.error:
+                pass
+        elif not active and self.local_cursor is not None:
+            visible, cursor = self.local_cursor
+            self.local_cursor = None
+            try:
+                pg.mouse.set_cursor(cursor)
+            except pg.error:
+                pass
+            pg.mouse.set_visible(visible)
 
     def set_title(self, extra: str = "") -> None:
         names = {None: "starting", "nvenc": "NVIDIA GPU", "vaapi": "GPU (VAAPI)", "cpu": "CPU, no GPU available"}
@@ -534,13 +598,13 @@ class VideoWindow:
         while True:
             motion = None
             redraw = False
-            for e in [pg.event.wait(500)] + pg.event.get():
+            for e in [pg.event.wait(100)] + pg.event.get():
                 if e.type == pg.MOUSEMOTION:
                     motion = e.pos
                     continue
                 if motion is not None and e.type in (pg.MOUSEBUTTONDOWN, pg.MOUSEBUTTONUP, pg.MOUSEWHEEL,
                                                      pg.KEYDOWN, pg.KEYUP, pg.TEXTINPUT, pg.WINDOWFOCUSLOST):
-                    redraw |= self.point(motion)
+                    redraw |= self.motion(motion)
                     motion = None
                 if e.type == pg.QUIT:
                     return
@@ -548,7 +612,7 @@ class VideoWindow:
                     redraw = True
                 self.on_input(e)
             if motion is not None:
-                redraw |= self.point(motion)
+                redraw |= self.motion(motion)
             while True:
                 try:
                     kind, value = self.events.get_nowait()
@@ -556,6 +620,12 @@ class VideoWindow:
                     break
                 redraw |= self.on_message(kind, value)
             now = time.monotonic()
+            redraw |= self.toolbar.tick(self.screen.get_size(), now) or self.redraw_controls
+            self.redraw_controls = False
+            self.control_cursor(bool(self.toolbar.pressed or self.toolbar.hover))
+            if self.toolbar.error:
+                self.message, self.message_until = self.toolbar.error, now + 4
+                self.toolbar.error = None
             if self.pointer_session:
                 self.pointer_session.check()
             if self.ending and now > self.ending[0]:
@@ -648,8 +718,9 @@ class VideoWindow:
         pg, images = self.pg, self.rfb.images
         if (images.width, images.height) != (self.width, self.height):
             self.width, self.height = images.width, images.height
-            self.open_window()
-        if not self.options.independent_pointers and images.cursor is not self.cursor:
+            if not self.full:
+                self.open_window()
+        if not self.options.independent_pointers and images.cursor is not self.cursor and self.local_cursor is None:
             self.cursor = images.cursor
             shape, spot = self.cursor
             pg.mouse.set_visible(shape is not None)
@@ -691,6 +762,7 @@ class VideoWindow:
             self.screen.blit(note, note.get_rect(bottomleft=area.bottomleft))
         if self.message:
             self.screen.blit(self.font.render(self.message, True, "white", "black"), (10, 10))
+        self.toolbar.draw(self.screen, self.full)
         self.pg.display.flip()
 
     def draw_pointers(self) -> None:
@@ -715,6 +787,14 @@ class VideoWindow:
         self.screen.blit(pg.image.frombuffer(memoryview(plane), (w, h), "RGB", plane.line_size), (x, y))
 
     # ── mouse and keyboard ──
+    def motion(self, pos):
+        bar = self.toolbar
+        if self.buttons:  # an existing remote drag owns the gesture through mouse-up
+            bar.pointer = None
+        elif bar.move(pos, self.screen.get_size()):
+            return bool(bar.drag)
+        return self.point(pos)
+
     def point(self, pos) -> bool:
         """Tell the server where the mouse is. Returns whether the picture has to move with it."""
         before = self.view
@@ -747,14 +827,38 @@ class VideoWindow:
 
     def on_input(self, e) -> None:
         pg = self.pg
-        if e.type == pg.KEYDOWN and e.key == pg.K_RETURN and e.mod & pg.KMOD_CTRL and e.mod & pg.KMOD_ALT:
+        if e.type == pg.WINDOWFOCUSLOST:
+            self.toolbar.cancel()
+            self.shortcut_down = None
             self.release_keys()
-            self.full = not self.full
-            self.open_window()
-        elif self.options.view_only or self.ending:
             return
-        elif e.type == pg.WINDOWFOCUSLOST:
-            self.release_keys()
+        if e.type == pg.WINDOWLEAVE:
+            self.toolbar.pointer = None
+            return
+        if e.type == pg.KEYUP and self.shortcut_down == e.key:
+            self.shortcut_down = None
+            return
+        if e.type == pg.KEYDOWN and (self.shortcut_down == e.key or
+                matches_key(pg, e, self.toolbar.config["shortcut"])):
+            if self.shortcut_down is None:
+                self.shortcut_down = e.key
+                self.toggle_fullscreen()
+            return
+        if e.type == pg.TEXTINPUT and self.shortcut_down is not None:
+            return
+        if e.type in (pg.MOUSEBUTTONDOWN, pg.MOUSEBUTTONUP, pg.MOUSEWHEEL) and not self.buttons and hasattr(self, "screen"):
+            action = self.toolbar.mouse(e, self.screen.get_size())
+            if action:
+                self.redraw_controls = True
+                if action == "fullscreen":
+                    self.toggle_fullscreen()
+                elif action == "minimize":
+                    self.release_keys()
+                    self.toolbar.cancel()
+                    pg.display.iconify()
+                return
+        if self.options.view_only or self.ending:
+            return
         elif self.options.independent_pointers and not (self.pointer_session and self.pointer_session.ready):
             return
         elif e.type == pg.MOUSEBUTTONDOWN and 1 <= e.button <= 3:

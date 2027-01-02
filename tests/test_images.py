@@ -332,6 +332,7 @@ class Session(unittest.TestCase):
     def run_window(self, server, act, **options):
         """Open the window, wait for the picture, call act(window) in another thread, then close it."""
         window, problems = VideoWindow(VideoOptions(102, server.port, "test1234", images=(6, 6), **options), 0, None), []
+        window.toolbar.config["enabled"] = False  # These tests compare every pixel with the server.
 
         def other():
             try:

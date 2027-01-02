@@ -279,6 +279,7 @@ class SavedSettings(unittest.TestCase):
         changes = {"profile": "fast", "view_only": True, "fullscreen": True, "fit": False,
                    "auto_reconnect": True, "show_remote_cursor": True, "independent_pointers": True,
                    "skip_version": "1.1.0",
+                   "controls": dict(shortcut="F11", opacity=40, enabled=False, size=125, auto_hide=False),
                    "names": {"103": "Office"}, "compression": {"102": False},
                    "user": "anna", "users": ["anna"], "passwords": {"anna": app.system.encrypt("anna", "hers")},
                    "window": {"place": "+10+20", "log": True}, "host_keys": {"a:1": "SHA256:x"},

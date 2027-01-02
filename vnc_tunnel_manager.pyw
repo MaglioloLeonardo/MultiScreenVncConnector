@@ -37,6 +37,7 @@ if sys.platform == "win32":
 else:
     import system_linux as system
 import presence
+import viewer_controls as controls
 import updater
 from drawing import icon_parts, make_dot, make_icon, make_switch
 
@@ -164,6 +165,7 @@ class Settings:
         "profile": "slow",
         "view_only": False,
         "fullscreen": False,
+        "controls": controls.DEFAULTS,
         "fit": True,            # shrinks displays larger than the monitor
         "auto_reconnect": False,
         "show_remote_cursor": False,
@@ -1229,11 +1231,16 @@ class Screen:
     started: float
     place: tuple | None = None  # where the window has to go, until it gets there
     placed: float = 0.0         # when it was first put there
+    internal: bool = True
 
 
 def builtin_viewer(settings: Settings, compressed: bool) -> bool:
     # The internal RFB client can ask the server to paint the shared pointer in its images.
-    return compressed or not TIGHTVNC or settings["show_remote_cursor"] or settings["independent_pointers"]
+    if compressed or not TIGHTVNC or settings["show_remote_cursor"] or settings["independent_pointers"]:
+        return True
+    raw = settings.get("controls", {"enabled": False}) if isinstance(settings, dict) else settings["controls"]
+    options = controls.preferences(raw)
+    return options["enabled"] or options["shortcut"] != controls.DEFAULT_KEY
 
 
 def viewer_command(viewer: str, disp: int, profile: Profile, view_only: bool,
@@ -1361,7 +1368,8 @@ def run_video(options: dict) -> int:
                          profile.quality, options["fullscreen"], options["view_only"],
                          options["user"], tuple(options["users"]), None if compressed else profile.levels,
                          compressed or options["fit"], show_remote_cursor=options.get("show_remote_cursor", False),
-                         independent_pointers=options.get("independent_pointers", False), icon=icon_parts(COLORS)),
+                         independent_pointers=options.get("independent_pointers", False), icon=icon_parts(COLORS),
+                         settings=options["settings"]),
             options["vnc_port"], lambda script, user: RemoteCommand(options, script, user),
             lambda script, user: RemoteCommand(options, script, user, duplex=True)).run()
     except (VideoError, OSError) as exc:
@@ -1707,6 +1715,10 @@ class TunnelManagerApp:
             button.grid(row=0, column=1 + i, padx=(0, px(4)))
             self.speed_buttons[key] = button
 
+        speed.columnconfigure(4, weight=1)
+        self.controls_button = ttk.Button(speed, text="Full screen controls…", command=self.open_controls)
+        self.controls_button.grid(row=0, column=5, sticky="e")
+
         options = ttk.Frame(outer)
         options.grid(row=4, column=0, sticky="ew", pady=(px(10), 0))
         options.columnconfigure(4, weight=1)
@@ -1817,6 +1829,127 @@ class TunnelManagerApp:
             master.geometry(geometry)
         if saved.get("zoomed") is True:
             maximize(master)
+
+    def _control_changed(self, key, value):
+        cfg = controls.preferences(self.settings["controls"])
+        if cfg[key] == value:
+            return
+        cfg[key] = value
+        self._save("controls", cfg)
+        # Existing built-in viewers watch their settings file. Only a separate
+        # TightVNC process must be replaced to gain the local controls.
+        if TIGHTVNC and builtin_viewer(self.settings, False):
+            external = [d for d, screen in self.screens.items() if not screen.internal and self._screen(d)]
+            if external:
+                self._reopen(external)
+
+    def open_controls(self):
+        dialog = tk.Toplevel(self.master)
+        dialog.title("Full screen controls")
+        dialog.transient(self.master)
+        dialog.resizable(False, False)
+        dialog.configure(bg=COLORS["bg"])
+        px = self.px
+        box = ttk.Frame(dialog, padding=px(18))
+        box.pack(fill="both", expand=True)
+        box.columnconfigure(1, weight=1)
+        cfg = controls.preferences(self.settings["controls"])
+        ttk.Label(box, text="Full screen controls", style="Title.TLabel").grid(
+            row=0, column=0, columnspan=3, sticky="w", pady=(0, px(14)))
+        shortcut = tk.StringVar(dialog, cfg["shortcut"])
+        enabled = tk.BooleanVar(dialog, cfg["enabled"])
+        auto = tk.BooleanVar(dialog, cfg["auto_hide"])
+        size = tk.StringVar(dialog, str(cfg["size"]) + "%")
+
+        percent = tk.StringVar(dialog, str(cfg["opacity"]) + "%")
+        hint = tk.StringVar(dialog)
+        listening = False
+
+        def finish(value=None):
+            nonlocal listening
+            listening = False
+            if value:
+                self._control_changed("shortcut", value)
+                shortcut.set(value)
+            record.configure(text="Change shortcut")
+            hint.set("Applies to the focused viewer. Changes are saved automatically.")
+
+        def capture():
+            nonlocal listening
+            if listening:
+                finish()
+                return
+            listening = True
+            record.configure(text="Cancel recording")
+            record.focus_set()
+            hint.set("Press a combination with Ctrl or Alt, a function key, or Esc.")
+
+        def keypress(event):
+            if not listening:
+                return
+            value = controls.capture_key(event.keysym, event.state)
+            if value:
+                finish(value)
+            elif not event.keysym.startswith(("Control", "Shift", "Alt")):
+                hint.set("Choose another shortcut. Try Ctrl+Shift+F, F11 or Esc.")
+            return "break"
+
+        def change_opacity(raw):
+            value = int(round(float(raw)))
+            percent.set(str(value) + "%")
+            self._control_changed("opacity", value)
+
+        def reset():
+            try:
+                for display in DISPLAYS:
+                    controls.position_file(self.settings.path, display).unlink(missing_ok=True)
+            except OSError:
+                messagebox.showerror(APP_NAME, "Could not reset all toolbar positions.", parent=dialog)
+            else:
+                hint.set("Toolbar positions reset to the bottom right.")
+
+        def toolbar_changed():
+            self._control_changed("enabled", enabled.get())
+            for widget in (hide, slider, sizes):
+                widget.state(["!disabled" if enabled.get() else "disabled"])
+
+        ttk.Label(box, textvariable=shortcut, style="Name.TLabel", padding=px(8), width=18).grid(
+            row=1, column=0, sticky="ew", padx=(0, px(8)))
+        record = ttk.Button(box, command=capture, width=17)
+        record.grid(row=1, column=1, padx=px(4))
+        record.bind("<KeyPress>", keypress)
+        record.bind("<FocusOut>", lambda e: finish() if listening else None)
+        ttk.Button(box, text="Default", command=lambda: finish(controls.DEFAULT_KEY)).grid(
+            row=1, column=2, sticky="e")
+        finish()
+        ttk.Label(box, textvariable=hint, style="Muted.TLabel").grid(
+            row=2, column=0, columnspan=3, sticky="w", pady=(px(7), px(14)))
+        ttk.Checkbutton(box, text="Show floating toolbar", variable=enabled, command=toolbar_changed).grid(
+            row=3, column=0, columnspan=3, sticky="w")
+        hide = ttk.Checkbutton(box, text="Collapse to a small button after 2 seconds", variable=auto,
+                               command=lambda: self._control_changed("auto_hide", auto.get()))
+        hide.grid(row=4, column=0, columnspan=3, sticky="w", pady=px(8))
+        ttk.Label(box, text="Toolbar opacity").grid(row=5, column=0, sticky="w")
+        slider = ttk.Scale(box, from_=20, to=100, orient="horizontal", value=cfg["opacity"],
+                           command=change_opacity, length=px(170))
+        slider.grid(row=5, column=1, sticky="ew", padx=px(8))
+        ttk.Label(box, textvariable=percent, width=5, anchor="e").grid(row=5, column=2, sticky="e")
+        ttk.Label(box, text="Toolbar size").grid(row=6, column=0, sticky="w")
+        sizes = ttk.Combobox(box, values=[f"{v}%" for v in controls.SIZES], state="readonly",
+                            textvariable=size, width=8)
+        sizes.grid(row=6, column=1, padx=px(8), pady=px(8), sticky="w")
+        sizes.bind("<<ComboboxSelected>>", lambda e: self._control_changed("size", int(size.get()[:-1])))
+        toolbar_changed()
+        note = "Drag the dotted grip to move the toolbar. Each display remembers its position."
+        if TIGHTVNC:
+            note += " To open standard VNC in TightVNC, hide the toolbar and use the default shortcut with both pointer options off."
+        ttk.Label(box, text=note, style="Muted.TLabel", wraplength=px(435)).grid(
+            row=7, column=0, columnspan=3, pady=(px(2), px(14)), sticky="w")
+        ttk.Button(box, text="Reset toolbar positions", command=reset).grid(
+            row=8, column=0, columnspan=2, sticky="w")
+        ttk.Button(box, text="Done", style="Primary.TButton", command=dialog.destroy).grid(
+            row=8, column=2, sticky="e")
+        make_modal(dialog)
 
     def _auto_reconnect_changed(self) -> None:
         self._save("auto_reconnect", self.auto_var.get())
@@ -2516,7 +2649,7 @@ class TunnelManagerApp:
         if place:
             kind = system.VIDEO_WINDOW_CLASS if internal else "tvnviewer-session-window"
             place = kind, place[1]
-        self.screens[disp] = Screen(compressed, proc, time.monotonic(), place)
+        self.screens[disp] = Screen(compressed, proc, time.monotonic(), place, internal=internal)
         self._later("check_viewers", 3000, self._refresh_viewers)
         self.log(f":{disp} opening the screen" + (", compressed" if compressed else ""))
         self.render()

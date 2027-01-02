@@ -76,7 +76,7 @@ it on another PC, copy it there with the file of the server's data.
 | Python, PyAV, pygame-ce | Not needed: they are inside the exe |
 | plink (PuTTY) | Inside the exe; if the PC has a newer one, that one is used |
 | RustDesk | Inside the exe, nothing to install. **Required programs…** also says whether you are signed in |
-| TightVNC Viewer | Used without compression when both pointer options are off. The program offers to install it with winget: only the viewer, not the server. Windows asks for an administrator |
+| TightVNC Viewer | Optional for standard VNC with the toolbar and both pointer options off and the default shortcut. The program offers to install it with winget: only the viewer, not the server. Windows asks for an administrator |
 
 The first time, Windows may show "Windows protected your PC", because the exe has no digital signature:
 "More info", then "Run anyway".
@@ -107,6 +107,27 @@ It works like the Windows one, except that:
   only your user can read;
 - signing in to RustDesk opens a second RustDesk window, which closes by itself at the end.
 
+## Full screen controls
+
+Choose **Full screen controls…** beside Speed. Click **Change shortcut** and press
+a key combination, F1–F24 or Esc. **Default** restores Ctrl+Alt+Enter. The shortcut
+toggles the focused viewer, including in view-only mode. The buttons minimize the
+viewer without disconnecting or switch between full screen and the previous window.
+
+The toolbar starts at the bottom right. Drag the dotted grip to move it. Each display
+remembers its own position on this computer, relative to the window size.
+**Reset toolbar positions** restores the starting positions. After two seconds of
+inactivity, the bar can collapse to a small button. Hover to expand it at full opacity.
+You can turn off collapsing, change the size or set idle opacity from 20% to 100%.
+Changes are saved automatically and apply to open built-in viewers. Local controls
+are never drawn on the remote screen.
+
+On Windows the built-in viewer is also used for uncompressed screens when the
+toolbar, a custom shortcut or either pointer option is active. Enabling these
+controls replaces an open external viewer. To use TightVNC again, hide the toolbar,
+restore the default shortcut, turn both pointer options off and reopen an
+uncompressed display. TightVNC uses its own shortcuts.
+
 ## User name
 
 The first time you connect, the program asks which user name to use on the server: one of those in the
@@ -127,7 +148,7 @@ says how. It is on until you turn it off, and each display remembers its own.
   (CPU). The program tries them in that order. The window's title says which one is in
   use, with frames per second and Mbit/s. **Ctrl+Alt+Enter** switches full screen on and off. If the server
   cannot do it, the program says why and offers to open the display without compression.
-- **Off**: TightVNC on Windows, the program's own window on Linux, with sharp text and little work for the server.
+- **Off**: the built-in viewer on both platforms by default, with sharp text and little work for the server.
 
 A virtual display lets only the user who started it capture its image. If the display belongs to another of
 the program's users, compression captures it as that user, with that user's password, and the window's title
@@ -163,7 +184,7 @@ connections to localhost. A proxy or shared SSH account can hide the actual view
 **Show remote cursor** shows the shared server pointer alongside your local pointer. On both
 Windows and Linux, it reopens the screens in place using the built-in viewer. This works with
 H.265 and with ordinary VNC when the server draws the cursor into the image. Turning it off
-restores TightVNC for uncompressed screens on Windows. The server still has one shared pointer
+allows TightVNC for uncompressed screens on Windows when the toolbar is off and the shortcut is the default. The server still has one shared pointer
 and you see its latest position regardless of which user moved it.
 
 ## Using several mice on the same display
