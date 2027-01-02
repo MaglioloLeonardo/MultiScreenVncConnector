@@ -1379,7 +1379,10 @@ def run_video(options: dict) -> int:
     failures = []
     transport = options.get("transport", "auto")
     rustdesk = options.get("rustdesk", False)
-    for backend in media.routes(transport, compressed, rustdesk):
+    routes = deque(media.routes(transport, compressed, rustdesk))
+    udp_failed = False
+    while routes:
+        backend = routes.popleft()
         media.report(options, "try-" + backend)
         try:
             if backend == "udp":
@@ -1394,7 +1397,7 @@ def run_video(options: dict) -> int:
                 rustdesk=rustdesk)
 
             def connected():
-                label = backend
+                label = "udp-fallback" if backend == "legacy" and udp_failed else backend
                 if backend == "wolf" and getattr(window.stream, "relayed", False) is True:
                     label = "wolf-rd" if rustdesk else "wolf-ssh"
                 media.report(options, label)
@@ -1405,9 +1408,18 @@ def run_video(options: dict) -> int:
             window.run()
             return 0
         except (VideoError, OSError) as exc:
-            failures.append(f"{media.LABELS[backend]} — {exc}")
+            udp_failed |= backend == "udp"
+            label = media.route_label(backend, rustdesk)
+            failures.append(f"{label} - {exc}")
+            if backend == "wolf" and transport == "wolf":
+                # Keep Wolf only strict unless the operator chooses a one-off
+                # fallback. Never change the saved profile on a failed launch.
+                if not system.ask(f"Display :{disp}", failures[-1] +
+                                  "\n\nUse VNC with H.265 over SSH for this session?"):
+                    return 1
+                routes.append("legacy")
     error = "\n\n".join(failures)
-    if not compressed or transport == "wolf":
+    if not compressed:
         system.show_error(f"Display :{disp}", error)
     elif system.ask(f"Display :{disp}", error + "\n\nOpen the display without compression?"):
         return WITHOUT_COMPRESSION
@@ -1428,7 +1440,7 @@ VIDEO_MODES = {
     # Short row label, menu description, caption when the screen is closed.
     "auto": ("Auto", "Auto   ·   Wolf first, then VNC", "Wolf → VNC"),
     "wolf": ("Wolf only", "Wolf only   ·   H.265 video", "H.265"),
-    "udp": ("VNC · UDP", "VNC   ·   H.265 over UDP", "H.265 · UDP"),
+    "udp": ("VNC · UDP", "VNC   ·   Direct UDP, then SSH", "UDP → SSH"),
     "legacy": ("VNC · SSH", "VNC   ·   H.265 over SSH", "H.265 · TCP"),
     "raw": ("Classic VNC", "Classic VNC   ·   No H.265", "RFB · SSH"),
 }
@@ -1683,6 +1695,7 @@ class Row:
         app, disp = self.app, self.disp
         menu = tk.Menu(self.more, tearoff=False)
         menu.add_command(label="Rename…", command=lambda: app.rename(disp))
+        menu.add_command(label="Video address for all displays…", command=app.change_video_address)
         menu.add_command(label="Restart tunnel", command=lambda: app.restart_tunnel(disp),
                          state="normal" if app.is_active(disp) else "disabled")
         menu.add_command(label=f"Copy the address localhost:{port_for(disp)}",
@@ -1711,6 +1724,8 @@ class Row:
         title, _, hint = VIDEO_MODES[mode]
         _paint(self.video_button, text=title)
         route = app.media_label(disp)
+        if SERVER.rustdesk_id and app.route.use_rustdesk and mode in ("auto", "wolf"):
+            hint = "Wolf → SSH" if mode == "auto" else "Via RustDesk"
         _paint(self.route, text=route or hint, foreground=COLORS["accent" if route else "muted"])
         if route:
             text = text.removesuffix(" Screen open, compressed.").removesuffix(" Screen open.")
@@ -2383,10 +2398,10 @@ class TunnelManagerApp:
         selected = next(iter(modes)) if len(modes) == 1 else ""
         if selected != self.all_mode.get():
             self.all_mode.set(selected)
-        fallback = "SSH" if SERVER.rustdesk_id and self.route.use_rustdesk else "UDP"
-        note = {"auto": f"Auto tries Wolf, then VNC over {fallback}.",
-                "wolf": "Wolf only, without VNC fallback.",
-                "udp": "VNC with H.265 video over UDP.",
+        via_rd = bool(SERVER.rustdesk_id and self.route.use_rustdesk)
+        note = {"auto": "Wolf via RustDesk, then VNC over SSH." if via_rd else "Wolf, VNC over UDP, then SSH.",
+                "wolf": "Wolf via RustDesk." if via_rd else "Wolf with no automatic fallback.",
+                "udp": "Direct UDP video, then SSH if blocked.",
                 "legacy": "VNC with H.265 video over SSH.",
                 "raw": "Classic VNC without H.265.",
                 "": "Video modes vary by display."}
@@ -2404,6 +2419,8 @@ class TunnelManagerApp:
         if label and screen.last_media != label:
             screen.last_media = label
             self.log(f":{disp} {label}")
+        if label == media.LABELS["udp-fallback"]:
+            return "VNC · SSH"
         return label or "Connecting…"
 
     def _speed_chosen(self) -> None:
@@ -2515,6 +2532,26 @@ class TunnelManagerApp:
         self.open_next.update(screens)
         self.start_queue = active + queued
         self._start_next()
+
+    def change_video_address(self):
+        if not SERVER.host:
+            self.open_setup()
+            return
+        host = simpledialog.askstring(
+            APP_NAME, "Direct video address for all displays (IP or DNS name, no port).\n"
+            "Leave blank to use the SSH server name. VNC · UDP sends video directly,\n"
+            "even when RustDesk carries the controls. Auto stays inside RustDesk.",
+            initialvalue=SERVER.media_host, parent=self.master)
+        if host is None or host.strip() == SERVER.media_host:
+            return
+        host = host.strip()
+        if host and not HOST_NAME.fullmatch(host):
+            messagebox.showerror(APP_NAME, "Enter just an IP address or host name.", parent=self.master)
+            return
+        SERVER.media_host = host
+        self._save("server", {**self.settings["server"], "media_host": host})
+        direct = ("udp",) if SERVER.rustdesk_id and self.route.use_rustdesk else ("udp", "wolf", "auto")
+        self._reopen(d for d in DISPLAYS if self._screen(d) and self.video_mode(d) in direct)
 
     def change_password(self) -> None:
         if self._ask_new_password(f"Password of {self.settings.user()} on the server (empty for the usual one)"):

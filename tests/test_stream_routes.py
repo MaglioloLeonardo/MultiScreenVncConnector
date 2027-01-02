@@ -81,7 +81,7 @@ class Routes(unittest.TestCase):
                     return mock.Mock(run=connected)
 
                 with mock.patch.object(app.system, "prepare_process"), mock.patch.object(app.system, "show_error"), \
-                        mock.patch.object(media, "prepare"), mock.patch.object(video_window, "VideoWindow", create):
+                        mock.patch.object(app.system, "ask", return_value=False), mock.patch.object(media, "prepare"), mock.patch.object(video_window, "VideoWindow", create):
                     result = app.run_video(dict(self.options, transport=mode, compressed=compressed))
                 self.assertEqual(result, int(failed and mode == "wolf"))
                 self.assertEqual(used, expected)
@@ -105,6 +105,69 @@ class Routes(unittest.TestCase):
                 _, opened, _ = wolf.open_wolf(spec, "invalid.example", None, None)
                 self.assertIs(opened, stream.return_value)
                 direct.assert_not_called()
+
+    def test_blocked_udp_and_missing_wolf_keep_hevc_without_changing_preferences(self):
+        for mode, rd, expected, prompt in (
+                ("auto", False, ["wolf", "udp", "legacy"], False),
+                ("auto", True, ["wolf", "legacy"], False),
+                ("udp", True, ["udp", "legacy"], False),
+                ("udp", False, ["udp", "legacy"], False),
+                ("wolf", True, ["wolf", "legacy"], True)):
+            with self.subTest(mode=mode, rd=rd):
+                used = []
+
+                def create(spec, *args, connected):
+                    used.append(spec.backend)
+                    self.assertTrue(spec.independent_pointers)
+                    self.assertEqual(spec.rustdesk, rd)
+                    self.assertIsNone(spec.images)
+                    if spec.backend != "legacy":
+                        raise OSError("No video")
+                    return mock.Mock(run=connected)
+
+                options = dict(self.options, transport=mode, rustdesk=rd)
+                with (mock.patch.object(app.system, "prepare_process"),
+                      mock.patch.object(app.system, "ask", return_value=True) as ask,
+                      mock.patch.object(media, "prepare"), mock.patch.object(video_window, "VideoWindow", create)):
+                    self.assertEqual(app.run_video(options), 0)
+                self.assertEqual(used, expected)
+                self.assertEqual(ask.called, prompt)
+                if prompt:
+                    self.assertIn("Wolf · RustDesk", ask.call_args.args[1])
+                    self.assertNotIn("UDP", ask.call_args.args[1])
+                self.assertEqual(options["transport"], mode)
+                self.assertFalse(self.path.exists())
+                label = media.status(self.path, 102, "test-id")
+                self.assertIn("VNC · SSH", label)
+                self.assertEqual("UDP unavailable" in label, "udp" in used)
+
+    def test_ssh_is_reported_only_after_a_decoded_frame(self):
+        ready = mock.Mock()
+        window = video_window.VideoWindow(video_window.VideoOptions(103, 6003, "", backend="legacy"),
+                                           6003, None, connected=ready)
+        window.video_deadline = 42
+        window.on_message("peers", [])
+        ready.assert_not_called()
+        window.on_message("frame", None)
+        window.on_message("frame", None)
+        self.assertIsNone(window.video_deadline)
+        ready.assert_called_once()
+
+    def test_video_address_keeps_encrypted_server_fields(self):
+        win = app.TunnelManagerApp.__new__(app.TunnelManagerApp)
+        win.settings = app.Settings(self.path)
+        win.master = mock.Mock()
+        saved = {"host": "server", "password": "protected", "rustdesk_id": "test"}
+        win.settings["server"] = saved
+        win.log = win._reopen = mock.Mock()
+        with (mock.patch.object(app.SERVER, "media_host", ""),
+              mock.patch.object(app.simpledialog, "askstring", side_effect=["10.1.1.10", None, "bad name", ""]),
+              mock.patch.object(app.messagebox, "showerror") as error):
+            for expected in ["10.1.1.10", "10.1.1.10", "10.1.1.10", ""]:
+                win.change_video_address()
+                self.assertEqual(app.SERVER.media_host, expected)
+                self.assertEqual(app.Settings(self.path)["server"], dict(saved, media_host=expected))
+            error.assert_called_once()
 
     def test_raw_without_tightvnc_uses_internal(self):
         win = app.TunnelManagerApp.__new__(app.TunnelManagerApp)

@@ -71,6 +71,13 @@ def find_screen_script(disp: int, port: int, *, pointer=False) -> str:
         if pointer else
         "ffmpeg -nostdin -hide_banner -loglevel error -f x11grab -video_size 16x16 -i $D -frames:v 1 -f null -"
     )
+    # When a different account owns TigerVNC, /proc and ss may hide
+    # its arguments. Only apply the standard mapping to manager ports.
+    fallback = ""
+    if disp in range(102, 106) and port == 5900 + disp:
+        # Keep the older same-number installations working too.
+        fallback = (f'if [ -z "$D" ] && [ ! -S /tmp/.X11-unix/X{disp} ] '
+                    f'&& [ -S /tmp/.X11-unix/X{disp-100} ]; then D=:{disp-100}; fi; ')
     return (
         f"I=$(ss -Hltnp 'sport = :{port}' 2>/dev/null | grep -o 'pid=[0-9]*'"
         " | head -n 1 | cut -d= -f2); "
@@ -85,7 +92,7 @@ def find_screen_script(disp: int, port: int, *, pointer=False) -> str:
         " | sed -n 's/^DISPLAY=//p'); "
         "[ -r /proc/$I/environ ] && K=$(tr '\\0' '\\n' </proc/$I/environ"
         " | sed -n 's/^XAUTHORITY=//p'); fi; "
-        f"D=${{D:-:{disp}}}; "
+        f"{fallback}D=${{D:-:{disp}}}; "
         "N=${D#:}; N=${N%%.*}; "
         "if [ ! -S /tmp/.X11-unix/X$N ]; then echo VTM:noscreen >&2; "
         "{ echo Screen wanted: $D; "
@@ -131,6 +138,12 @@ def video_script(options: VideoOptions, remote_port: int, width: int, height: in
     if udp:
         cpu = cpu.replace("log-level=error", "log-level=error:open-gop=0:repeat-headers=1")
     return (
+        # A Conda installation can shadow a full distribution FFmpeg with
+        # a build lacking X11 capture or HEVC. Keep a working custom build.
+        'if [ -x /usr/bin/ffmpeg ] && [ "$(command -v ffmpeg)" != /usr/bin/ffmpeg ]; then '
+        "{ ffmpeg -hide_banner -devices 2>/dev/null | grep -qw x11grab && "
+        "ffmpeg -hide_banner -encoders 2>/dev/null | grep -Eq 'libx265|hevc_nvenc|hevc_vaapi'; } "
+        '|| export PATH="/usr/bin:$PATH"; fi; '
         "command -v ffmpeg >/dev/null || { echo VTM:noffmpeg >&2; exit 3; }; "
         + find_screen_script(options.disp, remote_port) +
         f"E=$({ff} {sample} {nvenc} -f null - 2>&1) && "
@@ -385,6 +398,7 @@ class VideoWindow:
         self.frame = None           # last decoded frame
         self.pending = False        # a "frame" event is already in the queue
         self.frames = self.bytes = 0
+        self.video_deadline = None
         self.encoder = None
         self.notes = collections.deque(maxlen=20)
         self.message = "Waiting for the image..." if options.images else "Starting the video..."
@@ -411,7 +425,10 @@ class VideoWindow:
         self.rfb = None
         try:
             self.connect()
-            self.connected()
+            # Wolf and UDP already have a decoded frame. A successful RFB
+            # handshake alone cannot tell us whether FFmpeg over SSH works.
+            if self.options.images or self.options.backend in ("wolf", "udp"):
+                self.connected()
             pg.display.init()
             pg.font.init()
             self.wake = pg.event.custom_type()
@@ -487,6 +504,7 @@ class VideoWindow:
             self.stream.close()
         self.notes.clear()
         self.owner = None
+        self.video_deadline = time.monotonic() + 15
         self.stream = self.start_stream(
             video_script(self.options, self.remote_port, self.width, self.height), self.user)
         self.err_thread = threading.Thread(target=self.read_messages, daemon=True)
@@ -574,8 +592,9 @@ class VideoWindow:
         extra = (f" as {self.user}" if self.user != self.options.user else "") + extra
         if not self.options.images:
             extra = f" - H.265 - {names.get(self.encoder, self.encoder)}{extra}"
-            from client_runtime import LABELS
-            extra += " - " + LABELS.get(self.options.backend, "VNC")
+            from client_runtime import route_label
+            extra += " - " + route_label(self.options.backend, self.options.rustdesk,
+                                          getattr(self.stream, "relayed", False))
         self.pg.display.set_caption(f"Display :{self.options.disp}{name} - {self.width}x{self.height}{extra}")
 
     # ── other threads ──
@@ -663,6 +682,8 @@ class VideoWindow:
                     break
                 redraw |= self.on_message(kind, value)
             now = time.monotonic()
+            if self.video_deadline and now >= self.video_deadline and not self.ending:
+                raise VideoError("The SSH tunnel opened but no H.265 frame arrived. Check FFmpeg and X11 access.")
             redraw |= self.toolbar.tick(self.screen.get_size(), now) or self.redraw_controls
             self.redraw_controls = False
             self.control_cursor(bool(self.toolbar.pressed or self.toolbar.hover))
@@ -688,6 +709,9 @@ class VideoWindow:
 
     def on_message(self, kind: str, value) -> bool:
         if kind == "frame":
+            if self.video_deadline is not None:
+                self.video_deadline = None
+                self.connected()
             if self.message_until == float("inf"):
                 self.message = None
             if self.options.images:

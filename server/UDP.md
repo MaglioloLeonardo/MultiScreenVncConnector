@@ -21,10 +21,26 @@ The helper uses Python 3.8 or later. FFmpeg needs X11 capture, the
 `hevc_metadata` filter and at least one usable H.265 encoder. It probes NVIDIA
 NVENC, VAAPI and then libx265 in the same order as the SSH video mode.
 
+## Choose the video path
+
+**Use RustDesk** keeps the SSH login and controls in the RustDesk tunnel.
+In **Auto** it also keeps video in that tunnel, trying Wolf and then VNC over SSH.
+Choose **VNC · UDP** explicitly for separate direct UDP video. This requires a
+reachable address for the display host. On any row choose **… → Video address
+for all displays…** to set a hostname or IP address without a port. Clearing
+the field restores the configured SSH host name. This setting also applies to
+direct Wolf sessions. It leaves SSH credentials and the RustDesk ID unchanged.
+
+The receiver checks the first two IPv4 and IPv6 records in alternating order
+within the startup budget. A silent address gets 1.5 seconds to answer the
+authenticated probe. Once the network replies, the receiver waits for a complete
+HEVC frame. If UDP fails, the viewer opens a new H.265 stream over SSH and
+identifies the fallback below the selector. The next launch tries UDP again.
+A working RustDesk TCP forward alone cannot guarantee UDP connectivity.
+
 ## Network and troubleshooting
 
-Allow **UDP 49020–49059** from the viewer's network to the server's reachable
-address. Each active stream binds one available port. A server behind NAT needs
+For direct video, restrict **UDP 49020–49059** to trusted viewers on the server network. Each active stream binds one available port. A server behind NAT needs
 the same external and internal port numbers forwarded to that host. The viewer
 sends the first packet, so it needs outbound UDP and return traffic. A tunnel
 that only forwards TCP cannot carry these packets. Use the actual host's address

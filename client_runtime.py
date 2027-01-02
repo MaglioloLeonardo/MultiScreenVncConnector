@@ -13,10 +13,11 @@ if sys.platform == "win32":
 else:
     import system_linux as system
 
-ROUTES = {"auto": ("wolf", "udp"), "wolf": ("wolf",), "udp": ("udp",), "legacy": ("legacy",)}
+ROUTES = {"auto": ("wolf", "udp", "legacy"), "wolf": ("wolf",),
+          "udp": ("udp", "legacy"), "legacy": ("legacy",)}
 LABELS = {"wolf-rd": "Wolf · RustDesk", "wolf-ssh": "Wolf · SSH",
           "wolf": "Wolf · UDP", "udp": "VNC · UDP", "legacy": "VNC · SSH", "raw": "VNC · Raw",
-          "prepare": "Preparing…", "try-wolf": "Trying Wolf…", "try-udp": "Trying UDP…",
+          "udp-fallback": "VNC · SSH (UDP unavailable)", "prepare": "Preparing…", "try-wolf": "Trying Wolf…", "try-udp": "Trying UDP…",
           "try-legacy": "Opening SSH…", "try-raw": "Opening VNC…"}
 FROZEN = bool(getattr(sys, "frozen", False))
 
@@ -24,9 +25,15 @@ FROZEN = bool(getattr(sys, "frozen", False))
 def routes(mode, compressed, rustdesk=False):
     if not compressed:
         return ("raw",)
-    if rustdesk and mode == "auto":
+    if rustdesk and (mode == "auto" or mode not in ROUTES):
         return ("wolf", "legacy")
     return ROUTES.get(mode, ROUTES["auto"])
+
+
+def route_label(backend, rustdesk=False, relayed=False):
+    if backend == "wolf" and (rustdesk or relayed):
+        backend = "wolf-rd" if rustdesk else "wolf-ssh"
+    return LABELS.get(backend, "VNC")
 
 
 def report(options, stage):

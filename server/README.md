@@ -96,8 +96,10 @@ trusted copy of this repository. It installs no keys in the repository.
 
 For VNC ports 6002–6005 backed by X11 `:2`–`:5`, run the following from the
 project root as the desktop owner on the Linux server. The first command only
-checks for local X11 sockets and matching MIT cookies. The second asks for the
-server's trusted LAN or VPN IPv4 address and runs the installer with sudo.
+checks for local X11 sockets and matching MIT cookies. The second runs the
+installer with sudo and defaults to the loopback RustDesk relay. Use the complete
+server release with its Linux receiver. Pass `--direct` for the interactive
+IPv4 prompt or `--bind ADDRESS` to choose a trusted LAN or VPN address.
 
 ```sh
 bash server/setup-desktop.sh --plan
@@ -136,11 +138,11 @@ Run setup as the desktop owner while the desktops are running. The following
 example also grants the SSH login `ben` full access to the four desktops.
 Add other trusted logins with additional `--user` options. Use the same
 static LAN or VPN address that clients use for `media_host` in direct mode.
-Use `--rustdesk` instead for the loopback relay.
+The default is the loopback RustDesk relay. To publish directly, supply `--bind ADDRESS`.
 
 ```sh
 bash server/setup-desktop.sh --plan --user ben --autostart
-bash server/setup-desktop.sh --user ben --autostart
+bash server/setup-desktop.sh --user ben --rustdesk --autostart
 sudo systemctl is-enabled vtm-wolf-desktops.service
 sudo bash server/install.sh --check
 ```

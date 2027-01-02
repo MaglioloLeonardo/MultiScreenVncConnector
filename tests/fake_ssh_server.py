@@ -355,7 +355,9 @@ class _Channel:
 
         try:
             mode = "rwb" if getattr(run_command, "duplex", False) else "wb"
-            with self.inner.makefile(mode) as stdout:
+            # A subprocess needs a real file descriptor. BufferedRWPair has none.
+            buffering = 0 if getattr(run_command, "unbuffered", False) else -1
+            with self.inner.makefile(mode, buffering=buffering) as stdout:
                 status = run_command(command, stdout, write_stderr)
             self._send(MSG_CHANNEL_REQUEST, _string("exit-status") + b"\0" + _u32(status))
         except OSError:

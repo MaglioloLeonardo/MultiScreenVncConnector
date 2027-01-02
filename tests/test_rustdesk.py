@@ -230,6 +230,96 @@ class ThroughRustDesk(unittest.TestCase):
         self.until(lambda: first.poll() is not None)
         self.until(lambda: not self.window.rustdesk_button.winfo_ismapped())
 
+    def test_display_103_missing_wolf_uses_hevc_through_rustdesk(self):
+        # Real RustDesk, plink, viewer and HEVC decoder, local test peers.
+        # No shell command from the test server is executed.
+        from test_video import hevc_stream
+        video = hevc_stream((480, 270))
+
+        def respond(command, pipe, stderr):
+            if "VTM:missing" in command:
+                pipe.write(b"VTM:missing\n")
+                pipe.flush()
+                return 0
+            if "ffmpeg" in command and "x11grab" in command:
+                return video(command, pipe, stderr)
+            return 1
+
+        self.server.run_command = respond
+        self.window.set_mode("auto", 103)
+        self.window.open_screen(103)
+
+        def playing():
+            screen = self.window._screen(103)
+            return screen and any("VNC · SSH" in t and "fps" in t for _, _, t in shown(screen.proc.pid))
+
+        self.until(playing, timeout=55)
+        self.assertTrue(self.rustdesk.running())
+        self.assertEqual(self.window.media_label(103), "VNC · SSH")
+        commands = [c for _, name, c in self.server.events if name == "exec"]
+        self.assertTrue(any("VTM:missing" in c for c in commands))
+        self.assertFalse(any("VTM-UDP" in c for c in commands))
+        self.assertEqual(self.window.video_mode(103), "auto")
+
+    @unittest.skipUnless(os.environ.get("VTM_TEST_RUSTDESK_WOLF") == "1",
+                         "requires a disposable Wolf relay and X11 :3")
+    def test_display_103_wolf_hevc_through_rustdesk(self):
+        # The local SSH fixture accepts only two fixed test helpers. Compare
+        # the uploaded code with our checkout and run local files exclusively.
+        import re
+        import subprocess
+        import sys
+        import video_window
+        import wolf_control
+        from desktop import question
+
+        spec = video_window.VideoOptions(103, 6003, "", user="tester", backend="wolf", rustdesk=True)
+        helper = Path(__file__).resolve().parents[1] / "wolf_x11.py"
+
+        def respond(command, pipe, stderr):
+            if command == "exec python3 -I -u /etc/vtm-wolf/relay.py 103 8":
+                args = ["/usr/bin/python3", "-I", "-u", "/etc/vtm-wolf/relay.py", "103", "8"]
+            else:
+                identifier = re.search(r" VTM-([0-9a-f]{12})-tester 0$", command)
+                if not identifier:
+                    return 1
+                expected, payload = wolf_control.bootstrap(spec, identifier[1])
+                if command != expected:
+                    return 1
+                pipe.write(b"VTM:load\n")
+                pipe.flush()
+                remaining = memoryview(payload)
+                while remaining:
+                    part = pipe.read(len(remaining))
+                    if not part or part != remaining[:len(part)]:
+                        return 1
+                    remaining = remaining[len(part):]
+                args = [sys.executable, "-B", "-u", str(helper), "103", "shared", "VTM-123456abcdef-tester", "0"]
+            try:
+                return subprocess.run(args, stdin=pipe, stdout=pipe, timeout=60).returncode
+            except subprocess.TimeoutExpired:
+                return 1
+
+        respond.duplex = respond.unbuffered = True
+        self.server.run_command = respond
+        self.window.set_mode("wolf", 103)
+        self.window.open_screen(103)
+
+        def playing():
+            screen = self.window._screen(103)
+            if not screen:
+                return False
+            self.assertFalse(question(screen.proc.pid), "Unexpected fallback while streaming Wolf")
+            return any("Wolf · RustDesk" in title and "fps" in title
+                       for _, _, title in shown(screen.proc.pid))
+
+        self.until(playing, timeout=50)
+        self.assertTrue(self.rustdesk.running())
+        self.assertEqual(self.window.media_label(103), "Wolf · RustDesk")
+        self.assertFalse(self.vnc.clients)
+        self.assertEqual(self.server.count("exec"), 2)
+        print("Verified display 103 through the official RustDesk client, plink, Wolf and Moonlight")
+
     def test_direct_connection_does_not_start_rustdesk(self):
         self.window.route.use_rustdesk = False
         app.SERVER.ssh_port = self.server.port

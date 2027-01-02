@@ -1,6 +1,6 @@
 # VNC Tunnel Manager
 
-**3.0.2** streams Linux X11 desktops to Windows and Linux. Manager displays
+**3.0.3** streams Linux X11 desktops to Windows and Linux. Manager displays
 `102`–`105` can show X11 `:2`–`:5` or a custom set of desktops.
 Multiple viewers can work on the same applications with shared or independent input.
 
@@ -23,6 +23,11 @@ Keep the connection file private and separate from the download.
 
 Existing hosts can use the [VNC fallback with encrypted UDP video](server/UDP.md).
 With a RustDesk tunnel, **Auto** tries the Wolf relay and then **VNC · SSH**.
+With a direct connection it tries Wolf, **VNC · UDP** and then **VNC · SSH**.
+If you explicitly choose **VNC · UDP**, video uses a separate direct network path.
+Use the row's **… → Video address for all displays…** to set the address if needed.
+RustDesk continues to carry the controls. The client keeps H.265 over SSH when
+the direct path fails. The caption below the selector identifies the active route.
 The server setup runs separately from client updates. The manager never installs
 services, opens firewall ports or replaces a desktop on the server by itself.
 
@@ -164,7 +169,7 @@ the right one and remembers it. On Windows it is encrypted: only your account on
 one row or use **Set all displays** to apply a single choice to every row. The line
 below each menu shows the planned connection before opening and the actual route
 once connected. If Wolf is unavailable, **Auto** can show **VNC · SSH** through
-RustDesk or **VNC · UDP** on a direct connection.
+RustDesk or **VNC · UDP** followed by **VNC · SSH** on a direct connection.
 
 Each display remembers its choice. Upgrading keeps the previous transport for
 displays that used H.265 and selects **Classic VNC** wherever H.265 was off.
@@ -173,9 +178,9 @@ only the affected screens in place. **Line speed** applies to all displays.
 
 | Setting | Video | Keyboard, mouse and clipboard |
 | --- | --- | --- |
-| Auto (default) | Wolf first, then VNC over SSH for RustDesk or UDP for direct connections | Follows the active route |
-| Wolf only | GameStream via Moonlight, HEVC, 60 fps requested | Ordered SSH input and X11 clipboard, no RFB connection |
-| VNC · UDP | FFmpeg HEVC at 30 fps over authenticated, encrypted UDP | RFB through SSH, with independent input over SSH |
+| Auto (default) | Wolf first. VNC over SSH for RustDesk, or UDP then SSH for direct connections | Follows the active route |
+| Wolf only | GameStream via Moonlight, HEVC, 60 fps requested. Asks before a one-time VNC fallback | Ordered SSH input and X11 clipboard while using Wolf |
+| VNC · UDP | FFmpeg HEVC at 30 fps over authenticated, encrypted UDP with SSH fallback | RFB through SSH, with independent input over SSH |
 | VNC · SSH | FFmpeg HEVC at 30 fps through SSH | Same controls as VNC with UDP |
 | Classic VNC | Standard RFB images through SSH | RFB through SSH, with optional independent input |
 
@@ -200,7 +205,7 @@ For VNC compression the server tries FFmpeg's `hevc_nvenc`, `hevc_vaapi` and
 `libx265` encoders in order. If the SSH login lacks access to a VNC desktop,
 the manager can retry capture as its configured owner. The SSH tunnel stays yours.
 When compressed routes fail, Auto offers to open standard VNC. Choose **Wolf only**
-to diagnose Wolf without switching routes. The title shows the active route, frame
+to diagnose Wolf. If setup is missing, the prompt lets you use SSH video for this session and preserves your selection. The title shows the active route, frame
 rate and received video bitrate.
 
 | Line speed | H.265 target limit | FFmpeg quality setting |

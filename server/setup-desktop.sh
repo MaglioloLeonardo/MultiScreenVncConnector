@@ -12,21 +12,26 @@ args=(--user "$(id -un)")
 bind=
 plan=false
 rustdesk=false
+direct=false
 while (( $# )); do
     case "$1" in
         --plan) plan=true ;;
         --autostart) args+=(--autostart) ;;
-        --rustdesk) rustdesk=true; args+=(--rustdesk) ;;
+        --rustdesk) rustdesk=true ;;
+        --direct) direct=true ;;
         --bind) bind="${2:?Missing private IPv4 address}"; shift ;;
         --user) args+=(--user "${2:?Missing additional authorized SSH login}"); shift ;;
         --authority) auth="${2:?Missing path to the Xauthority file}"; shift ;;
-        *) echo "Usage: bash server/setup-desktop.sh [--plan] [--autostart] [--rustdesk | --bind IP] [--user EXTRA_LOGIN] [--authority PATH]"
+        *) echo "Usage: bash server/setup-desktop.sh [--plan] [--autostart] [--rustdesk | --direct | --bind IP] [--user EXTRA_LOGIN] [--authority PATH]"
            exit 2 ;;
     esac
     shift
 done
+# Default to the loopback relay. No empty IP prompt, no public listener.
+if ! "$direct" && [[ -z "$bind" ]]; then rustdesk=true; fi
 if "$rustdesk"; then
-    if [[ -n "$bind" ]]; then echo "Omit --bind when using RustDesk." >&2; exit 2; fi
+    if "$direct" || [[ -n "$bind" ]]; then echo "Omit --direct and --bind when using RustDesk." >&2; exit 2; fi
+    args+=(--rustdesk)
     bind=127.0.0.1
     echo "RustDesk mode. Wolf will listen only on the server loopback interface."
 fi
@@ -51,4 +56,14 @@ if [[ -d /etc/vtm-wolf/users ]]; then
     [[ "$confirm" == REPLACE ]] || exit 1
 fi
 sudo bash ./install.sh --bind "$bind" "${args[@]}"
-echo "All four Wolf profiles passed verification. Select Wolf only in the manager to test the connection."
+for display in 102 103 104 105; do
+    if [[ ! -r "/etc/vtm-wolf/users/$(id -un)/$display.json" ]]; then
+        echo "The Wolf profile for display $display is not readable." >&2
+        exit 1
+    fi
+done
+if "$rustdesk"; then
+    echo "All four Wolf profiles passed verification. Select Use RustDesk and Wolf only in the manager."
+else
+    echo "All four Wolf profiles passed verification. Select Wolf only with a direct route."
+fi
