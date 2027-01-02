@@ -1,6 +1,6 @@
 # VNC Tunnel Manager
 
-**3.0.3** streams Linux X11 desktops to Windows and Linux. Manager displays
+**3.0.4** streams Linux X11 desktops to Windows and Linux. Manager displays
 `102`–`105` can show X11 `:2`–`:5` or a custom set of desktops.
 Multiple viewers can work on the same applications with shared or independent input.
 

@@ -135,6 +135,13 @@ class WolfServer(unittest.TestCase):
     def test_docker_snap_mounts_only_private_server_configuration_and_unix_relays(self):
         template = wolf.compose("127.0.0.1", None, snap=True)
         self.assertIn(f"{wolf.SNAP}/cfg:/run/vtm-config:ro", template)
+        self.assertNotIn("no-new-privileges:true", template)
+        self.assertIn("entrypoint:\n      - /run/vtm-config/no-new-privs\n      - /bin/bash", template)
+        self.assertNotIn("unconfined", template)
+        self.assertIn("no-new-privileges:true", wolf.compose("127.0.0.1", None))
+        with mock.patch.object(Path, "read_text", return_value="entrypoint: /bin/bash"):
+            with self.assertRaisesRegex(ValueError, "Compose security"):
+                wolf.compose("127.0.0.1", None, snap=True)
         self.assertIn(f"{wolf.SNAP}/x11:/tmp/.X11-unix:ro", template)
         for text in ("/etc/vtm-wolf/", "/users", "docker.sock", "privileged:", "network_mode:"):
             self.assertNotIn(text, template)
@@ -143,6 +150,16 @@ class WolfServer(unittest.TestCase):
         self.assertIn("SocketMode=0600", units["socket"])
         self.assertIn("User=nobody", units["service"])
         self.assertIn("RestrictAddressFamilies=AF_UNIX", units["service"])
+
+    @unittest.skipUnless(Path("/usr/bin/cc").is_file(), "system compiler required")
+    def test_snap_launcher_enforces_no_new_privileges_before_exec(self):
+        with mock.patch.object(wolf, "ROOT", self.work):
+            wolf.snap_guard()
+            program = self.work / "no-new-privs"
+            result = subprocess.run([program, "cat", "/proc/self/status"], capture_output=True,
+                                    text=True, check=True, timeout=5)
+            self.assertRegex(result.stdout, r"NoNewPrivs:\s+1\b")
+            self.assertEqual(subprocess.run([program], timeout=5).returncode, 2)
 
     def test_display_mapping_only_accepts_unique_canonical_x11_numbers(self):
         path = self.work / "source"

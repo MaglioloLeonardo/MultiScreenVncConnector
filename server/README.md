@@ -183,6 +183,18 @@ to relay the selected UNIX sockets into the adjacent `x11` directory. Each
 opens no additional network ports. Per-login private keys stay outside the
 container. The manual installer also accepts `--docker-snap` for this layout.
 
+On Docker Snap, the first process enters the container's default AppArmor
+profile and sets NoNewPrivs before launching the startup shell. Install
+**build-essential** once on the Ubuntu host. Setup builds a static launcher
+from [no-new-privs.c](no-new-privs.c), stores it under root ownership and
+mounts it read-only. Boot does not invoke a compiler.
+Applying the [kernel flag](https://docs.kernel.org/userspace-api/no_new_privs.html)
+too early can block the transition from `snap.docker.dockerd` to
+[`docker-default`](https://docs.docker.com/engine/security/apparmor/).
+Setup checks the flag on the running supervisor. Keep AppArmor enabled.
+If a previous installation failed at this transition, rerun setup with the
+same login list and confirm replacement. This restarts only the Wolf stack.
+
 To inspect or stop the gateway with Docker Snap, pass the Compose file on
 [standard input](https://docs.docker.com/reference/cli/docker/compose/).
 

@@ -267,6 +267,16 @@ def compose(address, gpu, snap=False, autostart=False):
         # Docker must not revive the old X11 credentials before the readiness check.
         template = template.replace("restart: unless-stopped", "restart: on-failure")
     if snap:
+        # Docker Snap must first enter the container's docker-default
+        # AppArmor profile. Setting NNP in runc can prevent that transition.
+        # Apply it at the very first executable inside the container, before
+        # the shell reads any settings or starts Wolf. Fail closed on drift.
+        block = "    security_opt:\n      - no-new-privileges:true\n"
+        entry = "    entrypoint:\n      - /bin/bash\n"
+        if template.count(block) != 1 or template.count(entry) != 1:
+            raise ValueError("Unexpected Wolf Compose security or entrypoint configuration")
+        template = template.replace(block, "").replace(
+            entry, "    entrypoint:\n      - /run/vtm-config/no-new-privs\n      - /bin/bash\n")
         template = template.replace("/etc/vtm-wolf/cfg:", f"{SNAP}/cfg:")
         template = template.replace("/tmp/.X11-unix:", f"{SNAP}/x11:", 1)
     if gpu:
@@ -362,6 +372,24 @@ RestrictAddressFamilies=AF_UNIX
 """}
 
 
+def snap_guard():
+    """Build once during installation. Boots use the protected, static copy."""
+    target = ROOT / "no-new-privs"
+    if HERE == ROOT / "boot":
+        if not target.is_file() or target.is_symlink() or target.stat().st_uid or target.stat().st_mode & 0o022:
+            raise RuntimeError("Reinstall the Docker Snap NoNewPrivs launcher")
+        return
+    if not Path("/usr/bin/cc").is_file():
+        raise RuntimeError("Docker Snap setup needs a C compiler. Install build-essential on Ubuntu.")
+    with tempfile.TemporaryDirectory(dir=ROOT) as temp:
+        path = Path(temp) / target.name
+        subprocess.run(["/usr/bin/cc", "-static", "-Os", "-s", "-x", "c", "-", "-o", path],
+                       cwd="/", env={"PATH": "/usr/bin:/bin", "TMPDIR": temp},
+                       input=(HERE / "no-new-privs.c").read_bytes(), check=True, timeout=30)
+        path.chmod(0o500)
+        path.replace(target)
+
+
 def snap_config(state):
     snap_directory()
     for extension, content in relay_units().items():
@@ -387,6 +415,10 @@ def snap_config(state):
     if cfg.is_symlink() or cfg.stat().st_uid or cfg.stat().st_mode & 0o077:
         raise ValueError(f"{cfg} must be a private root directory")
     with tempfile.TemporaryDirectory(dir=SNAP) as temp:
+        guard = Path(temp) / "no-new-privs"
+        write(guard, (ROOT / guard.name).read_bytes())
+        guard.chmod(0o500)
+        guard.replace(cfg / guard.name)
         for name in ("config.toml", "Xauthority", "cert.pem", "key.pem"):
             path = Path(temp) / name
             write(path, (ROOT / "cfg" / name).read_bytes())
@@ -474,12 +506,17 @@ def check(state):
     request(address, dict(cert=cert, key=key, server_cert=(ROOT / "cfg/cert.pem").read_text()),
             "applist", expect_denied=True)
     print("Verified that Wolf rejects an unpaired certificate")
+    prefix = ("/run/vtm-config/no-new-privs",) if state.get("snap") else ()
+    if prefix:
+        docker(ROOT, "exec", "-T", "wolf", *prefix, "grep", "-Eq",
+               "^NoNewPrivs:[[:space:]]+1$", "/proc/1/status", timeout=10)
+        print("Verified NoNewPrivs on the Wolf supervisor")
     for number, actual in displays(state).items():
         auth = authority(actual, read_cookie(actual, ROOT / "cfg/Xauthority"))
         size = inspect_display(actual, auth, next(iter(state["logins"].values())))
         if size != tuple(state["sizes"][number]):
             raise RuntimeError(f"Display :{actual} changed size. Run the installer again.")
-        docker(ROOT, "exec", "-T", "wolf", "gst-launch-1.0", "-q", "ximagesrc",
+        docker(ROOT, "exec", "-T", "wolf", *prefix, "gst-launch-1.0", "-q", "ximagesrc",
                f"display-name=:{actual}", "use-damage=false", "show-pointer=false", "remote=true",
                "num-buffers=1", "!", "videoconvertscale", "!", "video/x-raw,format=I420", "!",
                "x265enc", "tune=zerolatency", "speed-preset=ultrafast", "option-string=pools=2",
@@ -656,6 +693,7 @@ def install(args, previous):
     if args.docker_snap:
         snap_directory()
         relay_units()
+        snap_guard()
     if args.xvfb and not shutil.which("Xvfb"):
         raise RuntimeError("Install xvfb first")
     if args.gpu and not Path("/dev/dri/renderD128").is_char_device():
@@ -732,7 +770,11 @@ def activate(stage, state, previous, rotate):
                 start(previous)
                 print("The previous Wolf service is running again.")
         else:
-            print("Installation failed. Inspect sudo docker compose -f /etc/vtm-wolf/compose.yaml logs wolf")
+            if state.get("snap"):
+                print("Installation failed. Inspect sudo cat /etc/vtm-wolf/compose.yaml | "
+                      "sudo docker compose -f - logs --tail 80 wolf")
+            else:
+                print("Installation failed. Inspect sudo docker compose -f /etc/vtm-wolf/compose.yaml logs wolf")
         raise
 
 
