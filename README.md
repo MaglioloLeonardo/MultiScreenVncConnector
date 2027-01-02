@@ -1,14 +1,25 @@
 # VNC Tunnel Manager
 
-Opens the SSH tunnels to the server and shows its displays `:102`–`:105`. For Windows and Linux.
+**3.0** streams the existing Linux X11 desktops `:102`–`:105` to Windows and Linux.
+Multiple viewers can work on the same applications with shared or independent input.
 
-The program is a single file for each system. Download it from the
-[latest release](https://github.com/MaglioloLeonardo/MultiScreenVncConnector/releases/latest):
-`VNC.Tunnel.Manager.exe` for Windows, `vnc-tunnel-manager` for Linux. Neither of them knows the server: the
-address and the passwords are in a separate file.
+Download the [Windows x64 client](https://github.com/MaglioloLeonardo/MultiScreenVncConnector/releases/latest/download/VNC.Tunnel.Manager.exe)
+or the [Linux x64 client](https://github.com/MaglioloLeonardo/MultiScreenVncConnector/releases/latest/download/vnc-tunnel-manager).
+Each portable file includes the Moonlight receiver, HEVC decoder, SSH client, UDP support
+and viewer. You do not need a separate Moonlight application or a GitHub token.
+Keep the connection file private and separate from the download.
 
-The manager uses a dark theme on Windows and Linux. It shows the installed version next to
-the title. Native system dialogs may follow the desktop theme.
+1. On the display host, follow the [Wolf setup guide](server/README.md). Grant each person
+   a separate SSH login and set up only the screens everyone in the group can access.
+2. On the client, load `connection.json` or keep your saved 2.x settings. Use a trusted LAN
+   or encrypted VPN for Wolf. Verify the SSH host key on first connection.
+3. Leave **Auto** selected with **H.265** enabled. Click **Open screen**.
+   The row shows the active video route and the names of connected users.
+
+Existing hosts can use the [VNC fallback with encrypted UDP video](server/UDP.md).
+If you have only an SSH or RustDesk TCP tunnel, choose **Legacy SSH**.
+The server setup runs separately from client updates. The manager never installs
+services, opens firewall ports or replaces a desktop on the server by itself.
 
 ## GitHub updates
 
@@ -51,6 +62,7 @@ This is what it looks like (`connection.example.json`):
 ```json
 {
     "host": "server.example.com",
+    "media_host": "",
     "ssh_port": 22,
     "users": ["anna", "bob"],
     "password": "the SSH password",
@@ -59,6 +71,8 @@ This is what it looks like (`connection.example.json`):
 }
 ```
 
+- Set `media_host` to a separate LAN or VPN address when the direct video route differs from `host`.
+  Leave it empty or omit it to use `host`. SSH still uses `host` and `ssh_port`.
 - `users`: the user names the program suggests, the usual one first. Others can be added in the window.
 - `password`: every user starts with this one. Its first 8 characters are also the VNC password of the displays.
 - `rustdesk_id`: empty, or left out, to do without RustDesk. Its password is not the SSH one.
@@ -76,7 +90,7 @@ it on another PC, copy it there with the file of the server's data.
 | Python, PyAV, pygame-ce | Not needed: they are inside the exe |
 | plink (PuTTY) | Inside the exe; if the PC has a newer one, that one is used |
 | RustDesk | Inside the exe, nothing to install. **Required programs…** also says whether you are signed in |
-| TightVNC Viewer | Optional for standard VNC with the toolbar and both pointer options off and the default shortcut. The program offers to install it with winget: only the viewer, not the server. Windows asks for an administrator |
+| TightVNC Viewer | Optional for standard VNC with the toolbar and both pointer options off and the default shortcut. If absent, the built-in viewer handles this mode too |
 
 The first time, Windows may show "Windows protected your PC", because the exe has no digital signature:
 "More info", then "Run anyway".
@@ -140,33 +154,48 @@ the right one and remembers it. On Windows it is encrypted: only your account on
 
 ## Opening a display
 
-**Open screen** opens the display, and its tunnel too if it is closed. The **Compression** switch next to it
-says how. It is on until you turn it off, and each display remembers its own.
+**Open screen** opens the SSH tunnel and the built-in viewer. Each display remembers
+its **H.265** switch. The **Video transport** selector affects compressed screens.
+Changing the route or line speed reopens those windows in place.
 
-- With **Compression** on, the server sends H.265 (HEVC) video. Mouse, keyboard and clipboard work as
-  usual. The server needs FFmpeg with `hevc_nvenc` (NVIDIA), `hevc_vaapi` (Intel/AMD) or `libx265`
-  (CPU). The program tries them in that order. The window's title says which one is in
-  use, with frames per second and Mbit/s. **Ctrl+Alt+Enter** switches full screen on and off. If the server
-  cannot do it, the program says why and offers to open the display without compression.
-- **Off**: the built-in viewer on both platforms by default, with sharp text and little work for the server.
+| Setting | Video | Keyboard, mouse and clipboard |
+| --- | --- | --- |
+| Auto (default) | Wolf first, then VNC with UDP if Wolf fails | Follows the active route |
+| Wolf only | GameStream via Moonlight, HEVC, 60 fps requested | Ordered SSH input and X11 clipboard, no RFB connection |
+| VNC with UDP | FFmpeg HEVC at 30 fps over authenticated, encrypted UDP | RFB through SSH, with independent input over SSH |
+| Legacy SSH | FFmpeg HEVC at 30 fps through SSH | Same controls as VNC with UDP |
+| H.265 off | Standard RFB images through SSH | RFB through SSH, with optional independent input |
 
-A virtual display lets only the user who started it capture its image. If the display belongs to another of
-the program's users, compression captures it as that user, with that user's password, and the window's title
-says so ("as anna"). The tunnel stays yours. If the display belongs to someone the program does not know,
-it tells you who.
+Wolf captures the desktop at its configured size. GameStream handles video packet loss
+and keyframe requests. The manager uses the same local viewer on both platforms to
+keep the toolbar and independent input consistent. Wolf negotiates silent audio.
+There is no desktop sound or gamepad forwarding.
 
-**Speed** changes the quality of both. A click on it, or on the switch, also applies to the screens already
-open: they close and reopen in the same place.
+The manager gets per-login, per-display credentials over verified SSH and checks the
+Wolf server certificate before launching the selected desktop. **Use Wolf only on
+a trusted network.** RTSP and video need a protected route. The client accepts
+private IPv4 addresses, the shared VPN range `100.64.0.0/10` and loopback.
+Keep the Wolf ports off the public Internet. See [server networking](server/README.md).
+A successful TCP tunnel alone does not establish a UDP route.
 
-| | Compression off | Compression on |
+For VNC compression the server tries FFmpeg's `hevc_nvenc`, `hevc_vaapi` and
+`libx265` encoders in order. If the SSH login lacks access to a VNC desktop,
+the manager can retry capture as its configured owner. The SSH tunnel stays yours.
+When compressed routes fail, Auto offers to open standard VNC. Choose **Wolf only**
+to diagnose Wolf without switching routes. The title shows the active route, frame
+rate and received video bitrate.
+
+| Line speed | H.265 target limit | FFmpeg quality setting |
 |---|---|---|
-| Slow line | the original program's options | up to 8 Mbit/s, quality 23 |
-| Normal line | less compression, better image | up to 15 Mbit/s, quality 21 |
-| Fast line | least compression, best image | up to 30 Mbit/s, quality 19 |
+| Slow | 8 Mbit/s | 23 |
+| Normal | 15 Mbit/s | 21 |
+| Fast | 30 Mbit/s | 19 |
 
 ## Who is viewing a display
 
-**Viewing** lists the distinct SSH accounts with an established VNC connection to that display.
+**Viewing** lists SSH accounts using the Wolf input helper or an established VNC
+connection. The Wolf check uses the process UID and short name reported by `ps`.
+Treat this list as a presence indicator. Visibility depends on server permissions.
 One account can appear on several displays and several accounts can appear on one display.
 A tunnel on its own does not count. Two people using the same login appear under one name.
 
@@ -179,7 +208,7 @@ A refused login pauses checks until you reconnect or change credentials.
 The Linux server must allow SSH commands and expose the local IPv4 and IPv6 socket tables in
 `/proc/net` to the account. The command uses `awk` and `id` to identify the owners of the
 connections to localhost. A proxy or shared SSH account can hide the actual viewer's identity.
-**Nobody** means the check returned no matching connections. **Unavailable** means it failed.
+**No viewers** means the check returned no matching connections. **Viewers unavailable** means it failed.
 
 **Show remote cursor** shows the shared server pointer alongside your local pointer. On both
 Windows and Linux, it reopens the screens in place using the built-in viewer. This works with
@@ -190,7 +219,7 @@ and you see its latest position regardless of which user moved it.
 ## Using several mice on the same display
 
 Turn on **Independent pointers** for each user who needs a separate mouse and
-keyboard. Other users can keep the setting off and use the shared VNC pointer.
+keyboard. Other users can keep the setting off and use the shared pointer.
 One click switches all open screens in place. The setting is off initially
 and is remembered. The built-in viewer handles both H.265 and ordinary VNC on Windows
 and Linux. Turning the option off restores the previous **Show remote cursor** setting.
@@ -203,7 +232,7 @@ When two users click controls in the same window, the independent pointer can wa
 up to 100 ms for a competing click to finish. Separate windows still accept
 simultaneous drags. If a button disappears during the wait, the viewer cancels the
 click to avoid activating the window underneath. Reopen connected viewers after
-updating so they start the new input helper. No server installation is needed.
+updating so they start the new input helper. The input helper travels over SSH. Wolf needs the one-time setup above.
 
 Each interactive independent viewer has a paired X11 pointer and keyboard. Click a window before
 typing. Moving over another window or scrolling leaves the keyboard on the window you
@@ -216,7 +245,7 @@ better than two fields in one application in those cases.
 
 The remote Linux display must support XInput 2 with multiple master pointers and XTEST.
 It needs Python 3.8 or later and the X libraries (`python3 libx11-6 libxi6 libxtst6` on
-Debian or Ubuntu). The SSH account needs access to that X11 display. As with compression,
+Debian or Ubuntu). The SSH account needs access to that X11 display. For VNC,
 the viewer may retry as the display owner if that account is already configured.
 Use a tunnel opened by the manager with a verified host key and plink 0.77 or newer.
 A native Wayland session or a VNC-only endpoint cannot provide these devices.
@@ -236,7 +265,7 @@ suspends both keyboard and mouse input. Reopen the display to retry or turn off
 - **Fit to monitor** shrinks displays larger than your monitor. Without it, TightVNC keeps them at
   full size with scroll bars, and on Linux the picture moves with the mouse.
 - **Show log** holds plink's messages, useful when something goes wrong.
-- **Reconnect by itself if the line drops** is off for new users. Turn it on to restore the
+- **Auto reconnect** is off for new users. Turn it on to restore the
   tunnels and screens after a connection loss. Existing preferences are preserved.
 - Closing a tunnel, or the window, also closes its screens.
 
@@ -245,7 +274,9 @@ it. If you can, compare it with what this prints on the server:
 `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`. If it ever changes, the program warns you before
 sending the password.
 
-## How it reaches the server
+## How SSH reaches the server
+
+These routes cover TCP. UDP video still travels directly to `media_host` or `host`.
 
 1. It tries the direct connection, and uses it if the server answers.
 2. If RustDesk already has a tunnel open on local port 2222, opened by you, it uses that one.
@@ -292,54 +323,71 @@ command line.
 On Linux: `~/.config/VncTunnelManager` (settings), `~/.local/share/VncTunnelManager` (RustDesk unpacked, about
 90 MB, and the PuTTY session) and `~/.config/rustdesk` (RustDesk's settings).
 
+The viewer writes a small `stream-<display>.status` file next to the settings.
+It contains a random viewer ID and a route code. Source installations also cache
+the receiver and optional wheels under the user's application data directory.
+
 ## Running the code
 
-On Windows, `Start VNC Tunnel Manager.cmd` runs the code with Python 3.9 or later and, if there is none, offers to
-install it for your user only. It needs the whole folder. Compression and both pointer options also require PyAV and pygame-ce.
+For development use Python 3.10+ with Tk and pip. On Windows run
+`Start VNC Tunnel Manager.cmd`. On Debian or Ubuntu you can use a private environment.
 
-```
-py -m pip install av pygame-ce
-```
-
-On Linux, with Python 3.10 or later. The displays, with or without compression, need PyAV and pygame-ce:
-
-```
+```sh
 sudo apt install python3-tk python3-venv
 python3 -m venv ~/vtm
-~/vtm/bin/pip install av pygame-ce
+~/vtm/bin/pip install av pygame-ce cryptography
 ~/vtm/bin/python vnc_tunnel_manager.pyw
 ```
 
+Source installations try to install missing binary wheels in a private directory on
+first use. For Wolf, build the [native receiver](native/BUILD.md) locally or let the
+viewer download the matching x64 receiver from the tagged public GitHub release.
+The viewer verifies the release digest and runs an offline self-test before caching it.
+Portable downloads include the receiver and Python libraries for offline use.
+
 ## Building the programs
 
-For each new version, increase `VERSION` in `version.py` (three numbers, for example `2.1.4`).
-Push the version change together with the runtime files to `main`. Build both executables from
-that commit and publish a stable release tagged `v2.1.4` with `VNC.Tunnel.Manager.exe` and
-`vnc-tunnel-manager`. The tag and embedded version must agree. Keep the `--check-install` startup
-check compatible with older updaters.
+Follow [native build prerequisites](native/BUILD.md) first. Both packaging scripts
+build and test the pinned Moonlight receiver, then include it, the notices, its
+corresponding source archive and the SSH helpers. Use a clean checkout.
 
-On Windows, run these commands from PowerShell in the project folder. Use a Python
-environment where the `python` command starts the interpreter with Tkinter.
+### Windows x64
 
-```
-python -m pip install pyinstaller av pygame-ce
+Use Visual Studio 2022 and PowerShell with Python 3.12 and vcpkg.
+
+```powershell
+& "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install openssl:x64-windows-static expat:x64-windows-static
+python -m pip install pyinstaller av pygame-ce cryptography
 .\windows\check.ps1
 ```
 
-The script runs the Windows tests, builds `dist/VNC.Tunnel.Manager.exe` and checks that
-the packaged HEVC decoder, plink and RustDesk load or are present. It uses test credentials
-and a local SSH test server.
+### Linux x64
 
-The Linux program, on Ubuntu 22.04. What is built there also runs on newer systems, not the other way round:
+Build on Ubuntu 22.04 for compatibility with newer systems.
 
-```
-sudo apt install python3-venv python3-tk libpython3.10 binutils
+```sh
+sudo apt install python3-venv python3-tk libpython3.10 binutils build-essential cmake git libssl-dev libexpat1-dev
 sh linux/build.sh
+./vnc-tunnel-manager --check-install 3.0.0
 ```
 
-It takes plink and RustDesk from `linux/tools`. `linux/build_plink.sh` makes that plink again from PuTTY's source.
+The build uses `linux/tools`. To rebuild plink from PuTTY source see `linux/build_plink.sh`.
+
+### Publishing
+
+Set `VERSION` in `version.py` and build both programs from the same commit.
+Keep `--check-install VERSION` compatible with older updaters. Publish a stable
+GitHub release tagged `vVERSION` with these filenames.
+
+* `VNC.Tunnel.Manager.exe` and `vnc-tunnel-manager`
+* `vtm-moonlight.exe` and `vtm-moonlight-linux-x64` from `native/dist`
+* `native/build/vtm-moonlight-source.zip` and the platform license notices
+* The server files under `server/` and checksums for the release assets
 
 ## Tests
+
+See [Wolf integration tests](server/README.md#disposable-test-host) and
+[UDP streaming tests](server/UDP.md). Run real desktop tests on disposable machines.
 
 ```
 python -m unittest discover -s tests
@@ -366,3 +414,9 @@ PuTTY is under the MIT licence; the Linux copy of plink has three small changes,
 `linux/build_plink.sh`. RustDesk 1.5.5 is included unmodified under the AGPL v3. PyAV (with FFmpeg)
 and pygame-ce (with SDL) are included unmodified under the BSD, GPL/LGPL and LGPL licences. Texts, origin
 and source code: `RUSTDESK-NOTICE.txt` and `VIDEO-NOTICE.txt` in `tools`.
+
+
+The separate Moonlight helper and its modifications are under GPLv3. See
+[native/NOTICE.txt](native/NOTICE.txt), the platform notices and
+`vtm-moonlight-source.zip` attached to the same release. Wolf is pulled by digest
+on the Linux host. The server package contains the configuration and installer.

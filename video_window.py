@@ -1,11 +1,7 @@
-"""The window of a remote display.
+"""Local SDL viewer for Wolf, VNC with UDP video, and compatibility sessions.
 
-With compression the whole display is one H.265 stream, made by the server's graphics card, which
-travels in an SSH session of its own. Without it, the images come from the VNC server: see
-rfb_images.py. Clipboard and ordinary input use the VNC tunnel. In independent mode each
-viewer sends keyboard and mouse events together over a dedicated SSH channel.
-
-It needs PyAV and pygame-ce, which are already inside the .exe.
+Wolf requires no VNC service. Video, input and clipboard all terminate in
+this same viewer, so shortcuts, local controls and MPX work on either route.
 """
 from __future__ import annotations
 
@@ -52,6 +48,8 @@ class VideoOptions:
     show_remote_cursor: bool = False
     independent_pointers: bool = False
     settings: str = ""    # preferences shared with the manager
+    media_host: str = ""
+    backend: str = "legacy"
 
 
 # ───────────────────────── Command run on the server ─────────────────────────
@@ -97,7 +95,7 @@ def find_screen_script(disp: int, port: int, *, pointer=False) -> str:
         f"[w]ayvnc|[d]ocker-proxy.* {port} ' "
         "| sed 's/-passwd [^ ]*/-passwd ***/' | cut -c1-110 | head -n 6; "
         "} >&2; exit 4; fi; "
-        "R=; for k in \"$A\" \"$K\" '' \"$HOME/.Xauthority\"; do "
+        "R=; for k in \"$A\" \"$K\" \"/etc/vtm-wolf/users/$(id -un)/Xauthority\" '' \"$HOME/.Xauthority\"; do "
         "unset XAUTHORITY; "
         "if [ -n \"$k\" ]; then [ -f \"$k\" ] && [ -r \"$k\" ] || continue; export XAUTHORITY=\"$k\"; fi; "
         f"W=$({probe} 2>&1) && {{ R=1; break; }}; done; "
@@ -109,24 +107,28 @@ def find_screen_script(disp: int, port: int, *, pointer=False) -> str:
     )
 
 
-def video_script(options: VideoOptions, remote_port: int, width: int, height: int) -> str:
+def video_script(options: VideoOptions, remote_port: int, width: int, height: int, *, udp=False) -> str:
     """Command run on the server: captures the display, compresses it and sends it.
 
     It tries NVENC (NVIDIA), then VAAPI (Intel/AMD), then the processor if no graphics card can be
     used. The "VTM:" lines on stderr say what it chose.
     """
     limit = f"-maxrate {options.mbit}M -bufsize {max(1, options.mbit * 1000 // 4)}k"
-    gop = FPS * KEY_SECONDS or 1
+    gop = FPS if udp else (FPS * KEY_SECONDS or 1)
     ff = "ffmpeg -nostdin -hide_banner -loglevel error"
     source = (f"-fflags nobuffer -f x11grab -draw_mouse {int(options.show_remote_cursor and not options.independent_pointers)} "
               f"-framerate {FPS} -video_size {width}x{height} -i $D")
     sample = "-f lavfi -i color=s=640x360:r=30 -frames:v 3"
     target = f"-an -g {gop} -bf 0 -flush_packets 1 -f hevc pipe:1"
+    if udp:
+        target = "-bsf:v hevc_metadata=aud=insert " + target
     nvenc = (f"-c:v hevc_nvenc -preset p4 -tune ull -rc vbr "
              f"-cq {options.quality} -b:v 0 {limit} -delay 0 -zerolatency 1")
     vaapi = f"-vf format=nv12,hwupload -c:v hevc_vaapi -b:v {options.mbit}M {limit}"
     cpu = (f"-pix_fmt yuv420p -c:v libx265 -preset ultrafast -x265-params log-level=error "
            f"-tune zerolatency -crf {options.quality} {limit}")
+    if udp:
+        cpu = cpu.replace("log-level=error", "log-level=error:open-gop=0:repeat-headers=1")
     return (
         "command -v ffmpeg >/dev/null || { echo VTM:noffmpeg >&2; exit 3; }; "
         + find_screen_script(options.disp, remote_port) +
@@ -352,7 +354,10 @@ class VideoWindow:
     `messages()` (lines the command writes on stderr), `explain()` (why SSH failed, if it did)
     and `close()`."""
 
-    def __init__(self, options: VideoOptions, remote_port: int, start_stream, start_pointer=None):
+    def __init__(self, options: VideoOptions, remote_port: int, start_stream, start_pointer=None,
+                 connected=lambda: None):
+        self.connected = connected
+        self.closing = threading.Event()
         os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
         # A click that activates a viewer is also the first click in it.
         os.environ.setdefault("SDL_MOUSE_FOCUS_CLICKTHROUGH", "1")
@@ -402,14 +407,10 @@ class VideoWindow:
     # ── opening and closing ──
     def run(self) -> None:
         pg = self.pg
-        self.rfb = RfbInput(self.options.vnc_port, self.options.password,
-                            lambda text: self.post("clip", text), lambda error: self.post("vnc_closed", error),
-                            self.options.images, self.new_image,
-                            self.options.show_remote_cursor and not self.options.independent_pointers)
-        self.width, self.height = self.rfb.width, self.rfb.height
-        if not self.options.images:
-            self.width, self.height = self.width & ~1, self.height & ~1         # H.265 wants even sizes
+        self.rfb = None
         try:
+            self.connect()
+            self.connected()
             pg.display.init()
             pg.font.init()
             self.wake = pg.event.custom_type()
@@ -423,20 +424,56 @@ class VideoWindow:
                 self.toggle_fullscreen()
             pg.key.set_repeat(400, 33)
             pg.key.start_text_input()
-            if not self.options.images:
+            if self.options.backend in ("wolf", "udp"):
+                threading.Thread(target=self.read_media, daemon=True).start()
+            elif not self.options.images:
                 self.open_stream()
             # Input has its own display probe and owner retry. Start it while
             # the encoder warms up, without replaying clicks from before login.
             self.open_pointer()
             self.loop()
         finally:
+            self.closing.set()
             self.release_keys()
-            if self.pointer_session:
-                self.pointer_session.close()
-            self.rfb.close()
             if self.stream is not None:
                 self.stream.close()
+            if self.pointer_session and self.pointer_session is not self.rfb:
+                self.pointer_session.close()
+            if self.rfb is not None:
+                self.rfb.close()
             pg.quit()
+
+    def connect(self):
+        opt = self.options
+        if opt.backend == "wolf":
+            from wolf_stream import open_wolf
+            self.rfb, self.stream, self.frame = open_wolf(opt, opt.media_host, self.start_pointer, self.post)
+            self.pointer_session = self.rfb
+            self.width, self.height = self.rfb.width, self.rfb.height
+            self.encoder = self.stream.encoder
+            return
+        self.rfb = RfbInput(opt.vnc_port, opt.password, lambda text: self.post("clip", text),
+                            lambda error: self.post("vnc_closed", error), opt.images, self.new_image,
+                            opt.show_remote_cursor and not opt.independent_pointers)
+        self.width, self.height = self.rfb.width, self.rfb.height
+        if not opt.images:
+            self.width, self.height = self.width & ~1, self.height & ~1
+        if opt.backend == "udp":
+            from udp_video import open_stream
+            self.stream = open_stream(opt, self.remote_port, opt.media_host,
+                                      self.width, self.height, self.start_pointer)
+            self.encoder = self.stream.encoder or "FFmpeg"
+            self.user = self.stream.user
+
+    def read_media(self):
+        try:
+            while not self.closing.is_set():
+                frame = self.stream.read_frame()
+                self.bytes = self.stream.bytes
+                self.new_frame(frame)
+        except OSError as exc:
+            if not self.closing.is_set():
+                self.post("media_closed", str(exc))
 
     def open_pointer(self) -> None:
         if self.options.independent_pointers and self.pointer_session is None:
@@ -536,6 +573,8 @@ class VideoWindow:
         extra = (f" as {self.user}" if self.user != self.options.user else "") + extra
         if not self.options.images:
             extra = f" - H.265 - {names.get(self.encoder, self.encoder)}{extra}"
+            from client_runtime import LABELS
+            extra += " - " + LABELS.get(self.options.backend, "VNC")
         self.pg.display.set_caption(f"Display :{self.options.disp}{name} - {self.width}x{self.height}{extra}")
 
     # ── other threads ──
@@ -658,6 +697,8 @@ class VideoWindow:
         elif kind == "unmapped":
             self.message = "Key unavailable on the remote keyboard layout."
             self.message_until = time.monotonic() + 4
+        elif kind == "media_closed" or (kind == "pointer_error" and self.options.backend == "wolf"):
+            self.ending = (time.monotonic(), VideoError(value))
         elif kind == "pointer_error":
             self.peers = []
             self.down.clear()
@@ -812,7 +853,7 @@ class VideoWindow:
     def send_pointer(self, buttons: int) -> None:
         if self.options.view_only or self.ending:
             return
-        if self.options.independent_pointers:
+        if self.options.independent_pointers or self.options.backend == "wolf":
             if self.pointer_session:
                 self.pointer_session.send(*self.pos, buttons)
         else:
@@ -821,7 +862,7 @@ class VideoWindow:
     def send_key(self, down: bool, sym: int) -> None:
         if self.options.view_only or self.ending:
             return
-        if self.options.independent_pointers:
+        if self.options.independent_pointers or self.options.backend == "wolf":
             if self.pointer_session:
                 self.pointer_session.send_key(down, sym)
         else:
@@ -930,7 +971,7 @@ class VideoWindow:
             return
         for ch in text:
             sym = keysym_for(ch)
-            if self.options.independent_pointers:
+            if self.options.independent_pointers or self.options.backend == "wolf":
                 if self.pointer_session:
                     self.pointer_session.send_text(sym)
             else:

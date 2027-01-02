@@ -1,0 +1,480 @@
+"""Install a private Wolf gateway to explicitly selected shared X11 displays."""
+import argparse
+import datetime as dt
+import fcntl
+import http.client
+import ipaddress
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import secrets
+import shutil
+import socket
+import ssl
+import struct
+import subprocess
+import tempfile
+import time
+import uuid
+import xml.etree.ElementTree as ET
+
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.x509.oid import NameOID
+
+HERE = Path(__file__).resolve().parent
+ROOT = Path("/etc/vtm-wolf")
+UNITS = Path("/etc/systemd/system")
+X11 = Path("/tmp/.X11-unix")
+PORT = 47984
+COOKIE_TYPE = b"MIT-MAGIC-COOKIE-1"
+
+
+def local_address(value):
+    ip = ipaddress.IPv4Address(value)
+    networks = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "127.0.0.0/8")
+    if not any(ip in ipaddress.IPv4Network(network) for network in networks):
+        raise ValueError("Choose one local LAN, VPN or loopback IPv4 address")
+    return str(ip)
+
+
+def dimensions(width, height):
+    size = int(width), int(height)
+    if any(v < 64 or v > 8192 or v % 2 for v in size):
+        raise ValueError("The X11 screen needs even dimensions between 64 and 8192")
+    return size
+
+
+def options(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check", action="store_true", help="check the installed gateway")
+    parser.add_argument("--bind", type=local_address, help="local LAN/VPN address, default 127.0.0.1")
+    parser.add_argument("--user", action="append", default=[], help="SSH login authorized for ALL listed displays")
+    parser.add_argument("--display", action="append", default=[], metavar="102[@2]=/path/to/Xauthority")
+    parser.add_argument("--xvfb", action="append", default=[], metavar="102=1920x1080")
+    parser.add_argument("--gpu", choices=["vaapi", "nvidia"], help="expose the first DRM render node to Wolf")
+    parser.add_argument("--rotate", action="store_true", help="replace all Wolf TLS identities")
+    args = parser.parse_args(argv)
+    if args.check:
+        if any(value for key, value in vars(args).items() if key != "check"):
+            parser.error("--check takes no other options")
+        return args
+    args.bind = args.bind or "127.0.0.1"
+    if not args.user or not (args.display or args.xvfb):
+        parser.error("specify --user and at least one --display or --xvfb")
+    args.logins = {}
+    for login in args.user:
+        if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9._-]{0,63}", login):
+            parser.error("invalid SSH login")
+        try:
+            account = pwd.getpwnam(login)
+        except KeyError:
+            parser.error(f"unknown SSH login {login}")
+        if account.pw_name != login or not account.pw_uid or account.pw_uid in args.logins.values():
+            parser.error("use distinct non-root SSH accounts")
+        args.logins[login] = account.pw_uid
+    args.screens = {}
+    args.x11 = {}  # Logical screen -> actual local X11 display number, as canonical decimal text.
+    for managed, specs in ((False, args.display), (True, args.xvfb)):
+        for spec in specs:
+            target, _, value = spec.partition("=")
+            number, separator, actual = target.partition("@")
+            if number not in ("102", "103", "104", "105") or number in args.screens:
+                parser.error("specify each manager screen once, from 102 through 105")
+            if not separator:
+                actual = number
+            elif managed or not re.fullmatch(r"0|[1-9][0-9]{0,4}", actual) or int(actual) > 65535:
+                parser.error("only --display accepts @ followed by an X11 number from 0 to 65535")
+            if actual in args.x11.values():
+                parser.error(f"X11 display :{actual} is already assigned")
+            args.x11[number] = actual
+            if managed:
+                if not re.fullmatch(r"[0-9]{2,4}x[0-9]{2,4}", value):
+                    parser.error("expected --xvfb 102=1920x1080")
+                args.screens[number] = dimensions(*value.split("x"))
+            else:
+                path = Path(value)
+                if not path.is_absolute() or not path.is_file():
+                    parser.error("expected --display 102=/absolute/path/to/Xauthority")
+                args.screens[number] = path
+    return args
+
+
+def identity(name):
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, name)])
+    now = dt.datetime.now(dt.timezone.utc)
+    cert = (x509.CertificateBuilder().subject_name(subject).issuer_name(subject)
+            .public_key(key.public_key()).serial_number(x509.random_serial_number())
+            .not_valid_before(now - dt.timedelta(minutes=5)).not_valid_after(now + dt.timedelta(days=1825))
+            .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+            .sign(key, hashes.SHA256()))
+    return (cert.public_bytes(serialization.Encoding.PEM).decode(),
+            key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.TraditionalOpenSSL,
+                              serialization.NoEncryption()).decode())
+
+
+def write(path, data, reader=None):
+    """Only create new files in a private staging directory. Never follow old exports."""
+    with path.open("xb") as file:
+        os.fchmod(file.fileno(), 0o400)
+        file.write(data.encode() if isinstance(data, str) else data)
+    if reader is not None:
+        subprocess.run(["setfacl", "-m", f"u:{reader}:r--", path], check=True)
+
+
+def authority(number, cookie, container=False):
+    # The container has its own hostname. FamilyWild still selects one display.
+    family = 65535 if container else 256
+    fields = (b"" if container else socket.gethostname().encode(), number.encode(), COOKIE_TYPE, cookie)
+    return struct.pack(">H", family) + b"".join(struct.pack(">H", len(v)) + v for v in fields)
+
+
+def read_cookie(number, path):
+    result = subprocess.run(["xauth", "-i", "-f", path, "nlist", ":" + number],
+                            capture_output=True, check=True, text=True, timeout=5)
+    for line in result.stdout.splitlines():
+        # xauth's numeric output is a hex dump of one length-prefixed Xauth record.
+        data = bytes.fromhex(line)
+        if data[:2] not in (b"\x01\x00", b"\xff\xff"):
+            continue
+        data = data[2:]
+        fields = []
+        for _ in range(4):
+            size = int.from_bytes(data[:2], "big")
+            fields.append(data[2:2 + size])
+            data = data[2 + size:]
+        if fields[1:3] == [number.encode(), COOKIE_TYPE] and len(fields[3]) == 16 and not data:
+            return fields[3]
+    raise ValueError(f"No local MIT-MAGIC-COOKIE-1 for :{number} in {path}")
+
+
+def xvfb(number, size, uid):
+    """Start an explicitly requested new X server, never replace an existing session."""
+    service = UNITS / f"vtm-xvfb-{number}.service"
+    display = X11 / f"X{number}"
+    auth = ROOT / "xvfb" / number
+    width, height = size
+    unit = f"""[Unit]
+Description=VTM shared X11 display :{number}
+After=systemd-tmpfiles-setup.service
+
+[Service]
+User={uid}
+ExecStart=/usr/bin/Xvfb :{number} -screen 0 {width}x{height}x24 -nolisten tcp -noreset -auth {auth}
+NoNewPrivileges=yes
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+"""
+    auth.parent.mkdir(mode=0o711, exist_ok=True)
+    auth.parent.chmod(0o711)
+    if service.exists():
+        if service.read_text() != unit or not auth.is_file():
+            raise ValueError(f"Existing {service} differs. Stop and retire that session explicitly first.")
+        cookie = read_cookie(number, auth)
+    else:
+        if display.exists() or (X11.parent / f".X{number}-lock").exists():
+            raise ValueError(f":{number} is in use, specify --display instead")
+        cookie = secrets.token_bytes(16)
+        write(auth, authority(number, cookie), uid)
+        write(service, unit)
+        service.chmod(0o644)
+    subprocess.run(["systemctl", "daemon-reload"], check=True)
+    subprocess.run(["systemctl", "enable", "--now", service.name], check=True)
+    for _ in range(100):
+        if display.is_socket():
+            return cookie
+        time.sleep(0.1)
+    raise RuntimeError(f"Xvfb did not start. Check journalctl -u {service.name}")
+
+
+def inspect_display(number, auth, uid):
+    # Do not connect a privileged X client to a user's X server.
+    nobody = pwd.getpwnam("nobody")
+    kwargs = dict(user=nobody.pw_uid, group=nobody.pw_gid, extra_groups=[], capture_output=True,
+                  text=True, timeout=8, cwd="/")
+    env = {"DISPLAY": ":" + number, "LC_ALL": "C", "XAUTHORITY": "/dev/null"}
+    if subprocess.run(["/usr/bin/xdpyinfo"], env=env, **kwargs).returncode == 0:
+        raise ValueError(f":{number} allows unauthenticated access. Enable X11 access control first.")
+    # Feed only this display's cookie to the authorized account, without an on-disk grant.
+    account = pwd.getpwuid(uid)
+    kwargs.update(user=uid, group=account.pw_gid)
+    with tempfile.TemporaryFile() as cookie:
+        cookie.write(auth)
+        cookie.seek(0)
+        os.fchown(cookie.fileno(), uid, account.pw_gid)
+        env["XAUTHORITY"] = f"/proc/self/fd/{cookie.fileno()}"
+        info = subprocess.run(["/usr/bin/xdpyinfo"], pass_fds=(cookie.fileno(),), env=env, **kwargs)
+    match = re.search(r"dimensions:\s+(\d+)x(\d+) pixels", info.stdout)
+    if info.returncode or not match:
+        raise ValueError(f"Cannot access :{number} with the selected Xauthority cookie")
+    for extension in ("XInputExtension", "XTEST"):
+        if extension not in info.stdout:
+            raise ValueError(f":{number} lacks {extension}")
+    return dimensions(*match.groups())
+
+
+def configuration(host_id, clients, displays):
+    lines = ['hostname = "VTM Wolf"', f'uuid = "{host_id}"', 'config_version = 7']
+    for uid, number, cert in clients:
+        lines.extend(("", "[[paired_clients]]", f"client_cert = {json.dumps(cert)}",
+                      f'app_state_folder = "vtm/{uid}/{number}"'))
+    lines.extend(("", "[[profiles]]", 'id = "moonlight-profile-id"'))
+    for number, actual in displays.items():
+        lines.extend(("", "[[profiles.apps]]", f'title = "VTM {number}"',
+                      "start_virtual_compositor = false", "start_audio_server = false",
+                      "[profiles.apps.runner]", 'type = "process"', 'run_cmd = "/usr/bin/sleep infinity"',
+                      "[profiles.apps.video]",
+                      f'source = "ximagesrc display-name=:{actual} use-damage=false show-pointer=false '
+                      'remote=true ! video/x-raw,framerate={fps}/1 ! queue max-size-buffers=1 leaky=downstream"'))
+    return "\n".join(lines) + "\n\n" + (HERE / "stream.toml").read_text()
+
+
+def compose(address, gpu):
+    template = (HERE / "compose.yaml").read_text().replace("127.0.0.1:", address + ":")
+    if gpu:
+        template += "    devices:\n      - /dev/dri/renderD128:/dev/dri/renderD128\n"
+    if gpu == "nvidia":
+        template = template.replace("    environment:\n", "    gpus: all\n    environment:\n"
+                                    "      NVIDIA_DRIVER_CAPABILITIES: compute,video,utility\n")
+    return template
+
+
+def build(stage, args, cookies, sizes, previous):
+    cfg = stage / "cfg"
+    cfg.mkdir(mode=0o700)
+    users = stage / "users"
+    users.mkdir()
+    users.chmod(0o711)
+    if previous:
+        host_id = previous["id"]
+        server_cert, key = [(ROOT / "cfg" / name).read_text() for name in ("cert.pem", "key.pem")]
+    else:
+        host_id = str(uuid.uuid4())
+        server_cert, key = identity("VTM Wolf")
+    write(cfg / "cert.pem", server_cert)
+    write(cfg / "key.pem", key)
+    write(cfg / "Xauthority", b"".join(authority(args.x11[n], v, True) for n, v in cookies.items()))
+    access = b"".join(authority(args.x11[n], v) for n, v in cookies.items())
+    clients = []
+    for login, uid in args.logins.items():
+        folder = users / login
+        folder.mkdir(mode=0o700)
+        subprocess.run(["setfacl", "-m", f"u:{uid}:r-x", folder], check=True)
+        write(folder / "Xauthority", access, uid)
+        for number, (width, height) in sizes.items():
+            filename = number + ".json"
+            if previous and previous["logins"].get(login) == uid and number in previous["sizes"]:
+                old = json.loads((ROOT / "users" / login / filename).read_text())
+                cert, key = old["cert"], old["key"]
+            else:
+                cert, key = identity(f"VTM {uid} {number}")
+            clients.append((uid, number, cert))
+            profile = dict(version=1, app="VTM " + number, x11=int(args.x11[number]),
+                           port=PORT, width=width, height=height,
+                           cert=cert, key=key, server_cert=server_cert)
+            write(folder / filename, json.dumps(profile) + "\n", uid)
+    write(cfg / "config.toml", configuration(host_id, clients, args.x11))
+    write(stage / "compose.yaml", compose(args.bind, args.gpu))
+    state = dict(id=host_id, bind=args.bind, logins=args.logins, sizes=sizes, x11=args.x11)
+    write(stage / "state.json", json.dumps(state))
+    return state
+
+
+def docker(root, *args, **kwargs):
+    return subprocess.run(["docker", "compose", "-f", root / "compose.yaml", *args],
+                          check=True, **kwargs)
+
+
+def request(address, profile, endpoint, expect_denied=False):
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname = False
+    context.load_verify_locations(cadata=profile["server_cert"])
+    with tempfile.TemporaryDirectory() as path:
+        pem = Path(path) / "client.pem"
+        write(pem, profile["cert"] + profile["key"])
+        context.load_cert_chain(pem)
+    connection = http.client.HTTPSConnection(address, PORT, context=context, timeout=4)
+    try:
+        connection.connect()
+        if connection.sock.getpeercert(binary_form=True) != ssl.PEM_cert_to_DER_cert(profile["server_cert"]):
+            raise ValueError("Wolf presented the wrong server certificate")
+        connection.request("GET", "/" + endpoint)
+        reply = connection.getresponse()
+        if expect_denied:
+            if reply.status != 401:
+                raise RuntimeError("Wolf did not reject an unpaired client")
+            return
+        if reply.status != 200:
+            raise RuntimeError(f"Wolf {endpoint} returned {reply.status}")
+        xml = ET.fromstring(reply.read(65536))
+        if xml.get("status_code") != "200":
+            raise RuntimeError(f"Wolf rejected {endpoint}")
+        return xml
+    finally:
+        connection.close()
+
+
+def displays(state):
+    # Early installations only support identical manager and X11 numbers.
+    return state.get("x11", {n: n for n in state["sizes"]})
+
+
+def check(state):
+    address = state["bind"]
+    expected = {"VTM " + number for number in state["sizes"]}
+    for login, uid in state["logins"].items():
+        account = pwd.getpwnam(login)
+        if account.pw_uid != uid:
+            raise ValueError(f"{login} changed UID. Reinstall and rotate credentials.")
+        folder = ROOT / "users" / login
+        # Probe the same files the SSH helper opens under the assigned login.
+        files = [folder / "Xauthority"] + [folder / f"{number}.json" for number in state["sizes"]]
+        for path in files:
+            access = subprocess.run(["/usr/bin/test", "-r", path, "-a", "!", "-w", path],
+                                    user=uid, group=account.pw_gid, extra_groups=[], cwd="/")
+            if access.returncode:
+                raise ValueError(f"Expected read-only access for {login} to {path}")
+        for number, (width, height) in state["sizes"].items():
+            profile = json.loads((folder / f"{number}.json").read_text())
+            if (profile["app"], profile["port"], profile["width"], profile["height"],
+                    profile.get("x11", int(number))) != (
+                    "VTM " + number, PORT, width, height, int(displays(state)[number])):
+                raise ValueError(f"Wrong Wolf profile for {login} :{number}")
+            listing = request(address, profile, "applist")
+            if {e.text for e in listing.findall("./App/AppTitle")} != expected:
+                raise RuntimeError("Unexpected Wolf apps")
+            info = request(address, profile, "serverinfo")
+            if int(info.findtext("ServerCodecModeSupport", "0")) & 257 != 257:
+                raise RuntimeError("Wolf is missing H.264 or HEVC support")
+            if info.findtext("PairStatus") != "1":
+                raise RuntimeError(f"Wolf did not recognize {login} :{number}")
+            print(f"Verified mutual TLS, apps and codecs for {login} :{number}")
+    cert, key = identity("Unpaired test client")
+    request(address, dict(cert=cert, key=key, server_cert=(ROOT / "cfg/cert.pem").read_text()),
+            "applist", expect_denied=True)
+    print("Verified that Wolf rejects an unpaired certificate")
+    for number, actual in displays(state).items():
+        auth = authority(actual, read_cookie(actual, ROOT / "cfg/Xauthority"))
+        size = inspect_display(actual, auth, next(iter(state["logins"].values())))
+        if size != tuple(state["sizes"][number]):
+            raise RuntimeError(f"Display :{actual} changed size. Run the installer again.")
+        docker(ROOT, "exec", "-T", "wolf", "gst-launch-1.0", "-q", "ximagesrc",
+               f"display-name=:{actual}", "use-damage=false", "show-pointer=false", "remote=true",
+               "num-buffers=1", "!", "videoconvertscale", "!", "video/x-raw,format=I420", "!",
+               "x265enc", "tune=zerolatency", "speed-preset=ultrafast", "option-string=pools=2",
+               "!", "fakesink", timeout=30)
+        print(f"Captured and encoded X11 :{actual} for VTM {number} from inside Wolf")
+
+
+def install(args, previous):
+    for tool in ("xauth", "xdpyinfo", "setfacl", "docker", "ffmpeg", "xclip"):
+        if not shutil.which(tool):
+            raise RuntimeError(f"Install {tool} first. See server/README.md")
+    if args.xvfb and not shutil.which("Xvfb"):
+        raise RuntimeError("Install xvfb first")
+    if args.gpu and not Path("/dev/dri/renderD128").is_char_device():
+        raise RuntimeError("No /dev/dri/renderD128. Omit --gpu to use software encoding.")
+    print("Every listed login will have full access to every listed X11 display.")
+    subprocess.run(["docker", "compose", "version"], check=True)
+    cookies = {}
+    sizes = {}
+    for number, source in args.screens.items():
+        actual = args.x11[number]
+        cookie = (read_cookie(actual, source) if isinstance(source, Path)
+                  else xvfb(actual, source, args.logins[args.user[0]]))
+        cookies[number] = cookie
+        sizes[number] = inspect_display(actual, authority(actual, cookie), args.logins[args.user[0]])
+    with tempfile.TemporaryDirectory(dir=ROOT) as temp:
+        stage = Path(temp)
+        state = build(stage, args, cookies, sizes, None if args.rotate else previous)
+        docker(stage, "config", "--quiet")
+        docker(stage, "pull", "--policy", "missing")
+        activate(stage, state, previous, args.rotate)
+
+
+def start(state):
+    try:
+        docker(ROOT, "up", "-d", "--force-recreate")
+        # Docker's TCP proxy may accept connections before Wolf is listening.
+        login, number = next(iter(state["logins"])), next(iter(state["sizes"]))
+        profile = json.loads((ROOT / "users" / login / f"{number}.json").read_text())
+        for _ in range(90):
+            try:
+                request(state["bind"], profile, "applist")
+                break
+            except (OSError, http.client.HTTPException):
+                time.sleep(0.5)
+        else:
+            raise RuntimeError("Wolf HTTPS did not start")
+        check(state)
+    except BaseException:
+        docker(ROOT, "stop")
+        raise
+
+
+def activate(stage, state, previous, rotate):
+    # Never reactivate removed accounts, screens, bindings or retired keys.
+    restore = (previous and not rotate and previous["bind"] == state["bind"]
+               and previous["logins"].items() <= state["logins"].items()
+               and displays(previous).items() <= displays(state).items())
+    running = restore and docker(ROOT, "ps", "-q", "--status", "running", "wolf",
+                                 stdout=subprocess.PIPE).stdout.strip()
+    if previous:
+        docker(ROOT, "down")
+    names = ("cfg", "users", "compose.yaml", "state.json")
+    try:
+        for name in names:
+            if (ROOT / name).exists():
+                (ROOT / name).rename(stage / ("old-" + name))
+            (stage / name).rename(ROOT / name)
+        start(state)
+    except BaseException:
+        if restore:
+            for name in names:
+                old = stage / ("old-" + name)
+                if old.exists():
+                    if (ROOT / name).exists():
+                        (ROOT / name).rename(stage / name)
+                    old.rename(ROOT / name)
+            print("Installation failed. Restored the previous Wolf configuration.")
+            if running:
+                start(previous)
+                print("The previous Wolf service is running again.")
+        else:
+            print("Installation failed. Inspect sudo docker compose -f /etc/vtm-wolf/compose.yaml logs wolf")
+        raise
+
+
+def main():
+    args = options()
+    if os.geteuid() != 0:
+        raise SystemExit("Run this installer as root on the intended Linux server")
+    os.umask(0o077)
+    ROOT.mkdir(mode=0o700, exist_ok=True)
+    if ROOT.is_symlink() or ROOT.stat().st_uid != 0 or ROOT.stat().st_mode & 0o022:
+        raise ValueError(f"{ROOT} must be a root-owned, protected directory")
+    ROOT.chmod(0o711)
+    with (ROOT / ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        current = ROOT / "state.json"
+        previous = json.loads(current.read_text()) if current.exists() else None
+        if args.check:
+            if not previous:
+                raise ValueError("VTM Wolf has not been installed")
+            check(previous)
+        else:
+            install(args, previous)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, RuntimeError, KeyError, ET.ParseError,
+            subprocess.SubprocessError, http.client.HTTPException) as exc:
+        raise SystemExit(f"VTM Wolf: {exc}") from None

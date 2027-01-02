@@ -34,6 +34,13 @@ for pair in $pairs; do
         display=
     fi
 done
+# The Wolf helper sets its short process name after authorizing the display.
+# Use the login UID and command name only. No private arguments are read.
+ps -eo uid=,comm= 2>/dev/null | awk '$2 ~ /^vtm-wolf-10[2-5]$/ {print substr($2,10),$1}' |
+while read -r display uid; do
+    name=$(id -nu "$uid" 2>/dev/null) || name="uid-$uid"
+    echo "VTM:user $display $name"
+done
 echo VTM:done
 """.replace("LOOKUP", lookup)
 

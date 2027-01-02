@@ -52,6 +52,7 @@ class Video(test_window.Window):
 
     def setUp(self):
         super().setUp()
+        self.settings["transport"] = "legacy"
         self.server.run_command = hevc_stream((480, 270))
 
     def open(self, disp=102):

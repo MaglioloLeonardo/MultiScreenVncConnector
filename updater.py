@@ -155,7 +155,8 @@ def download(update, target, progress=_silent):
 # the launcher icon and other local files in place. Never use extractall on an update.
 REQUIRED = {ENTRY, "drawing.py", "rfb_images.py", "video_window.py", "system_linux.py",
             "system_windows.py", "version.py", "updater.py", "presence.py", "pointer_session.py", "mpx_server.py",
-            "cursor_overlay.py", "viewer_controls.py"}
+            "cursor_overlay.py", "viewer_controls.py", "client_runtime.py", "wolf_stream.py",
+            "wolf_control.py", "wolf_x11.py", "udp_sender.py", "udp_video.py"}
 TOOL = re.compile(r"(?:linux/tools/(?:plink|rustdesk-[0-9.]+-x86_64\.deb)|"
                   r"tools/(?:plink\.exe|rustdesk-[0-9.]+\.zip|icon\.ico|[A-Za-z0-9.-]+\.txt))")
 

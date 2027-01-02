@@ -1,0 +1,55 @@
+# Wolf v7 composes each pipeline from source, video parameters, encoder and sink.
+# All VTM apps override this default source with their own X11 display.
+[gstreamer.video]
+default_source = 'videotestsrc name=interpipesrc_{session_id}_video is-live=true pattern=black'
+default_sink = 'queue ! rtpmoonlightpay_video name=moonlight_pay payload_size={payload_size} fec_percentage={fec_percentage} min_required_fec_packets={min_required_fec_packets} ! appsink name=wolf_udp_sink sync=false max-buffers=1 drop=true'
+av1_encoders = []
+
+# Wolf tries these first when the matching GPU has been passed through.
+[gstreamer.video.defaults.nvcodec]
+video_params = 'videoconvertscale ! video/x-raw,format=NV12,width={width},height={height},pixel-aspect-ratio=1/1,colorimetry={color_space}'
+video_params_zero_copy = ""
+
+[gstreamer.video.defaults.va]
+video_params = 'videoconvertscale ! video/x-raw,format=NV12,width={width},height={height},pixel-aspect-ratio=1/1,colorimetry={color_space}'
+video_params_zero_copy = ""
+
+[[gstreamer.video.h264_encoders]]
+plugin_name = "nvcodec"
+check_elements = ["nvh264enc"]
+encoder_pipeline = 'nvh264enc preset=p1 tune=ultra-low-latency zerolatency=true rc-mode=cbr bitrate={bitrate} gop-size=120 aud=false ! h264parse ! video/x-h264,profile=main,stream-format=byte-stream,alignment=au'
+
+[[gstreamer.video.h264_encoders]]
+plugin_name = "va"
+check_elements = ["vah264enc", "vapostproc"]
+encoder_pipeline = 'vah264enc b-frames=0 ref-frames=1 key-int-max=120 rate-control=cbr bitrate={bitrate} num-slices={slices_per_frame} aud=false ! h264parse ! video/x-h264,profile=main,stream-format=byte-stream,alignment=au'
+
+[[gstreamer.video.hevc_encoders]]
+plugin_name = "nvcodec"
+check_elements = ["nvh265enc"]
+encoder_pipeline = 'nvh265enc preset=p1 tune=ultra-low-latency zerolatency=true rc-mode=cbr bitrate={bitrate} gop-size=120 aud=false ! h265parse ! video/x-h265,profile=main,stream-format=byte-stream,alignment=au'
+
+[[gstreamer.video.hevc_encoders]]
+plugin_name = "va"
+check_elements = ["vah265enc", "vapostproc"]
+encoder_pipeline = 'vah265enc b-frames=0 ref-frames=1 key-int-max=120 rate-control=cbr bitrate={bitrate} num-slices={slices_per_frame} aud=false ! h265parse ! video/x-h265,profile=main,stream-format=byte-stream,alignment=au'
+
+
+[[gstreamer.video.h264_encoders]]
+plugin_name = "x264"
+check_elements = ["x264enc", "ximagesrc", "videoconvertscale"]
+video_params = 'videoconvertscale ! video/x-raw,format=I420,width={width},height={height},pixel-aspect-ratio=1/1,colorimetry={color_space}'
+encoder_pipeline = 'x264enc tune=zerolatency speed-preset=ultrafast bframes=0 ref=1 sliced-threads=true threads={slices_per_frame} key-int-max=120 bitrate={bitrate} aud=false ! video/x-h264,profile=high,stream-format=byte-stream,alignment=au'
+
+[[gstreamer.video.hevc_encoders]]
+plugin_name = "x265"
+check_elements = ["x265enc"]
+video_params = 'videoconvertscale ! video/x-raw,format=I420,width={width},height={height},pixel-aspect-ratio=1/1,colorimetry={color_space}'
+encoder_pipeline = 'x265enc tune=zerolatency speed-preset=ultrafast bitrate={bitrate} option-string="info=0:keyint=120:repeat-headers=1:aud=0:annexb=1:open-gop=0:bframes=0:pools=2:frame-threads=1" ! video/x-h265,profile=main,stream-format=byte-stream,alignment=au'
+
+[gstreamer.audio]
+# Provide Moonlight with clocked stereo silence without accessing any host audio.
+default_source = 'audiotestsrc name=interpipesrc_{session_id}_audio is-live=true wave=silence samplesperbuffer=240'
+default_audio_params = 'audioconvert ! audio/x-raw,format=S16LE,rate=48000,channels={channels}'
+default_opus_encoder = 'opusenc bitrate={bitrate} bitrate-type=cbr frame-size={packet_duration} audio-type=restricted-lowdelay'
+default_sink = 'queue ! rtpmoonlightpay_audio name=moonlight_pay packet_duration={packet_duration} encrypt={encrypt} aes_key="{aes_key}" aes_iv="{aes_iv}" ! appsink name=wolf_udp_sink sync=false'

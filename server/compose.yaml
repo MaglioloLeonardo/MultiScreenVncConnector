@@ -1,0 +1,35 @@
+name: vtm-wolf
+services:
+  wolf:
+    image: ghcr.io/games-on-whales/wolf@sha256:1e90e85a0527ea399e239efc9a1331d7fd702045c8540ec8cf0c816fdf090aa8
+    # Start Wolf's own supervisor directly. Keep writable runtime state in RAM.
+    user: "0:0"
+    tmpfs:
+      - /etc/wolf/cfg:mode=0700
+    entrypoint:
+      - /bin/bash
+      - -ec
+      - |
+        umask 077
+        cp /run/vtm-config/{config.toml,cert.pem,key.pem,Xauthority} /etc/wolf/cfg/
+        chmod 0600 /etc/wolf/cfg/{config.toml,cert.pem,key.pem}
+        exec /bin/bash /opt/gow/startup-app.sh
+    restart: unless-stopped
+    stop_grace_period: 35s
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      XAUTHORITY: /etc/wolf/cfg/Xauthority
+      GST_XINITTHREADS: "1"
+      WOLF_USE_ZERO_COPY: "FALSE"
+      WOLF_ALLOW_UNKNOWN_ISSUER_CERTS: "FALSE"
+    volumes:
+      - /etc/vtm-wolf/cfg:/run/vtm-config:ro
+      - /tmp/.X11-unix:/tmp/.X11-unix:ro
+    # The installer substitutes the selected local address. No HTTP pairing port.
+    ports:
+      - "127.0.0.1:47984:47984/tcp"
+      - "127.0.0.1:48010:48010/tcp"
+      - "127.0.0.1:47999:47999/udp"
+      - "127.0.0.1:48100:48100/udp"
+      - "127.0.0.1:48200:48200/udp"

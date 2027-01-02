@@ -1,13 +1,4 @@
-"""VNC Tunnel Manager
-
-Opens SSH tunnels to the server with plink (PuTTY) and shows its displays through them, either as a
-video compressed by the server's graphics card (compression on) or as VNC images (off): with TightVNC
-Viewer on Windows by default, in the built-in window on Linux or with the remote cursor enabled. If the server does not answer directly it gets
-there through RustDesk. At startup it checks that the programs it needs are there.
-
-It only uses Python's standard library (3.9 or later, with Tkinter). The window of the video also needs
-PyAV and pygame-ce, which are already inside the program in a single file.
-"""
+"""Manage Wolf and VNC desktops with verified SSH, local input and portable viewers."""
 from __future__ import annotations
 
 import base64
@@ -37,9 +28,10 @@ if sys.platform == "win32":
 else:
     import system_linux as system
 import presence
+import client_runtime as media
 import viewer_controls as controls
 import updater
-from drawing import icon_parts, make_dot, make_icon, make_switch
+from drawing import icon_parts, make_icon, make_switch
 
 # ───────────────────────── Connection ─────────────────────────
 TVNVIEWER = r"C:\Program Files\TightVNC\tvnviewer.exe"
@@ -69,6 +61,8 @@ class Server:
     rustdesk_id: str = ""           # without spaces; empty not to use RustDesk
     rustdesk_password: str = ""     # not the SSH one
 
+    media_host: str = ""           # optional direct LAN/VPN address for video
+
     # The two passwords, and whose they are for `system.encrypt`: a user cannot have these names.
     SECRETS = (("password", "the server"), ("rustdesk_password", "RustDesk on the server"))
 
@@ -91,6 +85,7 @@ class Server:
         users = tuple(users) if isinstance(users, list) else ()
         wrong = [key for key, right in (
             ("host", HOST_NAME.fullmatch(host)),
+            ("media_host", not data.get("media_host") or HOST_NAME.fullmatch(text("media_host").strip())),
             ("ssh_port", re.fullmatch(r"[0-9]{1,5}", port) and 0 < int(port) < 65536),
             ("users", users and all(isinstance(name, str) and USER_NAME.fullmatch(name) for name in users)),
             ("password", text("password")),
@@ -100,7 +95,7 @@ class Server:
             raise ValueError("This is not the file with the server's data.")
         if wrong:
             raise ValueError(f"In the file with the server's data, this is missing or wrong: {', '.join(wrong)}.")
-        return cls(host, int(port), users, text("password"), number, text("rustdesk_password"))
+        return cls(host, int(port), users, text("password"), number, text("rustdesk_password"), text("media_host").strip())
 
     @classmethod
     def read(cls, path: str | Path) -> "Server":
@@ -163,6 +158,7 @@ class Settings:
         "plink_path": "",
         "viewer_path": "",
         "profile": "slow",
+        "transport": "auto",
         "view_only": False,
         "fullscreen": False,
         "controls": controls.DEFAULTS,
@@ -191,6 +187,8 @@ class Settings:
             for key, default in self.DEFAULTS.items():
                 if isinstance(saved.get(key), type(default)):
                     self.data[key] = saved[key]
+            if self.data["transport"] not in media.ROUTES:
+                self.data["transport"] = "auto"
 
     def __getitem__(self, key):
         return self.data[key]
@@ -275,7 +273,7 @@ TOOLS = (PLINK, VIEWER, RUSTDESK) if TIGHTVNC else (PLINK, RUSTDESK)
 
 def missing_tools(settings: Settings) -> list[Tool]:
     return [tool for tool in TOOLS if (tool is not RUSTDESK or SERVER.rustdesk_id)
-            and (tool is not VIEWER or not builtin_viewer(settings, False)) and not find_tool(tool, settings)]
+            and tool is not VIEWER and not find_tool(tool, settings)]
 
 
 def find_tool(tool: Tool, settings: Settings) -> str:
@@ -1232,6 +1230,8 @@ class Screen:
     place: tuple | None = None  # where the window has to go, until it gets there
     placed: float = 0.0         # when it was first put there
     internal: bool = True
+    media_id: str = ""
+    last_media: str = ""
 
 
 def builtin_viewer(settings: Settings, compressed: bool) -> bool:
@@ -1293,7 +1293,7 @@ class RemoteCommand:
         login = user, Settings(Path(options["settings"])).password(user)
         self._password_file = write_password_file(options["plink"], login[1])
         if duplex and not self._password_file:
-            raise OSError("Independent pointers require plink 0.77 or later")
+            raise OSError("This mode requires plink 0.77 or later")
         self._job = system.ChildJob()              # however this process ends, plink ends too
         try:
             self._proc = subprocess.Popen(
@@ -1362,37 +1362,137 @@ def run_video(options: dict) -> int:
         return 1
     disp, profile = options["disp"], PROFILES.get(options["profile"], PROFILES["slow"])
     compressed = options["compressed"]
+    media.report(options, "prepare")
     try:
-        VideoWindow(
-            VideoOptions(disp, options["vnc_port"], SERVER.password[:8], options["name"], profile.mbit,
-                         profile.quality, options["fullscreen"], options["view_only"],
-                         options["user"], tuple(options["users"]), None if compressed else profile.levels,
-                         compressed or options["fit"], show_remote_cursor=options.get("show_remote_cursor", False),
-                         independent_pointers=options.get("independent_pointers", False), icon=icon_parts(COLORS),
-                         settings=options["settings"]),
-            options["vnc_port"], lambda script, user: RemoteCommand(options, script, user),
-            lambda script, user: RemoteCommand(options, script, user, duplex=True)).run()
-    except (VideoError, OSError) as exc:
-        if not compressed:
-            system.show_error(f"Display :{disp}", str(exc))
-        elif system.ask(f"Display :{disp}", f"{exc}\n\nOpen the display without compression?"):
-            return WITHOUT_COMPRESSION
-    return 0
+        media.prepare()
+    except OSError as exc:
+        system.show_error(APP_NAME, str(exc))
+        return 1
+    failures = []
+    transport = options.get("transport", "auto")
+    for backend in media.routes(transport, compressed):
+        media.report(options, "try-" + backend)
+        try:
+            if backend == "udp":
+                media.prepare(udp=True)
+            spec = VideoOptions(
+                disp, options["vnc_port"], SERVER.password[:8], options["name"], profile.mbit,
+                profile.quality, options["fullscreen"], options["view_only"],
+                options["user"], tuple(options["users"]), None if compressed else profile.levels,
+                compressed or options["fit"], show_remote_cursor=options.get("show_remote_cursor", False),
+                independent_pointers=options.get("independent_pointers", False), icon=icon_parts(COLORS),
+                settings=options["settings"], media_host=SERVER.media_host or SERVER.host, backend=backend)
+            window = VideoWindow(spec, options["vnc_port"],
+                                 lambda script, user: RemoteCommand(options, script, user),
+                                 lambda script, user: RemoteCommand(options, script, user, duplex=True),
+                                 connected=lambda: media.report(options, backend))
+            window.run()
+            return 0
+        except (VideoError, OSError) as exc:
+            failures.append(f"{media.LABELS[backend]} — {exc}")
+    error = "\n\n".join(failures)
+    if not compressed or transport == "wolf":
+        system.show_error(f"Display :{disp}", error)
+    elif system.ask(f"Display :{disp}", error + "\n\nOpen the display without compression?"):
+        return WITHOUT_COMPRESSION
+    return 1
 
 
 # ───────────────────────── Window ─────────────────────────
 COLORS = {
-    "bg": "#10151e", "card": "#19212e", "line": "#303e51", "field": "#111925",
-    "text": "#eff4fc", "muted": "#afbed1", "on_accent": "#071a2c",
-    "accent": "#74baff", "accent_hover": "#98ceff", "accent_off": "#324966",
-    "hover": "#2a394f", "button": "#222e3f",
-    "idle": "#8696ac", "ok": "#60dfb1", "busy": "#ffc674", "error": "#ff958e",
+    "bg": "#10141c", "card": "#191f2a", "line": "#30394a", "field": "#0d1118",
+    "text": "#f1f5fb", "muted": "#a7b5ca", "on_accent": "#071828",
+    "accent": "#81caff", "accent_hover": "#a3daff", "accent_off": "#244464",
+    "hover": "#313f54", "button": "#242e3e", "outline": "#414f65",
+    "idle": "#8292a9", "ok": "#67e0b2", "busy": "#ffcb7a", "error": "#ff9d98",
 }
+
+
+TRANSPORTS = {
+    "auto": ("Auto", "Try Wolf first, then VNC with encrypted H.265 over UDP."),
+    "wolf": ("Wolf only", "Use Wolf for video. Skip the VNC fallback."),
+    "udp": ("VNC with UDP", "Use VNC input and encrypted H.265 video over UDP."),
+    "legacy": ("Legacy SSH", "Send H.265 video through the SSH connection over TCP."),
+}
+
+
+def _rounded(left, top, right, bottom, radius):
+    """Signed distance to a rounded rectangle, for antialiased Tk images."""
+    def distance(x, y):
+        dx = max(left - x, x - right) + radius
+        dy = max(top - y, y - bottom) + radius
+        return (max(dx, 0) ** 2 + max(dy, 0) ** 2) ** 0.5 + min(max(dx, dy), 0) - radius
+    return distance
+
+
+def _display_icon(root, size, state=None):
+    """The monitor in the title and the smaller status monitors in the table."""
+    from drawing import paint, segment
+
+    c, unit = COLORS, size / 36
+    bg = c["card" if state else "bg"]
+    outline = c["muted" if state else "accent"]
+    light = c[state or "ok"]
+
+    def box(*args):
+        return _rounded(*(x * unit for x in args))
+
+    def dot(r):
+        return segment(27 * unit, 24 * unit, 27 * unit, 24 * unit, r * unit)
+
+    return paint(root, size, size, bg,
+                 (outline, box(15, 23, 19, 30, 1)), (outline, box(9, 29, 25, 31, 1)),
+                 (outline, box(1, 5, 33, 26, 4)), (bg, box(3, 7, 31, 24, 2)),
+                 (light, box(7, 11, 16, 13, 1)), (light, box(7, 15, 23, 17, 1)),
+                 (bg, dot(6.6)), (light, dot(4.5)))
+
+
+def _button_styles(root, style, px):
+    """Nine-slice images keep the corner radius constant at every button width."""
+    from drawing import paint
+
+    c, corner = COLORS, px(6)
+    size = 2 * corner + 3
+    root.surfaces = {}
+
+    def surface(bg, edge, fill):
+        key = bg, edge, fill
+        if key not in root.surfaces:
+            root.surfaces[key] = paint(root, size, size, c[bg],
+                                       (c[edge], _rounded(0, 0, size, size, corner)),
+                                       (c[fill], _rounded(1, 1, size-1, size-1, corner-1)))
+        return root.surfaces[key]
+
+    for kind, bg in (("Action", "bg"), ("Tunnel", "card"), ("Open", "card"), ("Choice", "bg")):
+        primary, choice = kind == "Open", kind == "Choice"
+        fill = "accent" if primary else "card" if choice else "button"
+        hover = "accent_hover" if primary else "hover"
+        edge = "accent" if primary else "outline" if kind == "Tunnel" else "line"
+        element = kind + ".surface"
+        name = kind + (".Toolbutton" if choice else ".TButton")
+        style.element_create(element, "image", surface(bg, edge, fill),
+                             ("disabled", surface(bg, "line", bg)),
+                             ("selected", "focus", surface(bg, "text", "accent_off")),
+                             ("selected", surface(bg, "accent", "accent_off")),
+                             ("focus", surface(bg, "text" if primary else "accent", fill)),
+                             ("active", surface(bg, edge, hover)),
+                             border=corner+1, padding=0, sticky="nswe")
+        style.layout(name, [(element, {"sticky": "nswe", "children": [
+            ("Button.padding", {"sticky": "nswe", "children": [
+                ("Button.label", {"sticky": "nswe"})]})]})])
+        style.configure(name, padding=(px(9), px(6)), anchor="center", font=system.font(10, primary),
+                        foreground=c["on_accent" if primary else "text"])
+        style.map(name, foreground=[("disabled", c["idle"]), ("selected", c["accent"])])
 
 
 def apply_style(root: tk.Misc) -> None:
     c, font = COLORS, system.font
     system.prepare_look(root, c)
+    scale = root.winfo_fpixels("1i") / 96
+
+    def px(value):
+        return max(1, round(scale * value))
+
     style = ttk.Style(root)
     style.theme_use("clam")
     root.configure(bg=c["bg"])
@@ -1402,12 +1502,17 @@ def apply_style(root: tk.Misc) -> None:
     style.configure("Card.TFrame", background=c["card"])
     style.configure("Border.TFrame", background=c["line"])
     for name, extra in {
-        "Title.TLabel": {"font": font(15, bold=True)},
+        "Title.TLabel": {"font": font(16, bold=True)},
+        "Section.TLabel": {"font": font(12, bold=True)},
+        "Version.TLabel": {"foreground": c["accent"], "font": font(9, bold=True),
+                           "background": c["accent_off"], "padding": (px(6), px(2))},
         "Muted.TLabel": {"foreground": c["muted"], "font": font(9)},
         "Card.TLabel": {"background": c["card"]},
         "Name.TLabel": {"background": c["card"], "font": font(11, bold=True)},
         "Status.TLabel": {"background": c["card"], "foreground": c["muted"]},
         "Column.TLabel": {"background": c["card"], "foreground": c["muted"], "font": font(9)},
+        "Heading.TLabel": {"background": c["card"], "foreground": c["muted"], "font": font(9, bold=True)},
+        "Route.TLabel": {"background": c["card"], "foreground": c["accent"], "font": font(9, bold=True)},
         "Error.TLabel": {"background": c["card"], "foreground": c["error"]},
     }.items():
         style.configure(name, **extra)
@@ -1425,16 +1530,8 @@ def apply_style(root: tk.Misc) -> None:
               background=[("disabled", c["accent_off"]), ("active", c["accent_hover"])],
               foreground=[("disabled", c["muted"])],
               bordercolor=[("focus", c["text"])])
-    style.configure("More.TButton", padding=(4, 5), width=3)
-    # A choice among a few buttons, always all in sight: the pressed one is the current one.
-    style.configure("Choice.Toolbutton", background=c["card"], padding=(10, 4), borderwidth=1,
-                    relief="solid", anchor="center")
-    style.map("Choice.Toolbutton",
-              background=[("selected", c["accent"]), ("active", c["hover"])],
-              foreground=[("selected", c["on_accent"])],
-              bordercolor=[("focus", c["text"]), ("selected", c["accent"])],
-              lightcolor=[("selected", c["accent"])], darkcolor=[("selected", c["accent"])],
-              relief=[("selected", "solid")])
+    _button_styles(root, style, px)
+    style.configure("More.Tunnel.TButton", padding=(px(3), px(6)), width=3)
     style.configure("TEntry", fieldbackground=c["field"], foreground=c["text"],
                     insertcolor=c["text"], selectbackground=c["accent"], selectforeground=c["on_accent"],
                     lightcolor=c["field"], darkcolor=c["field"], padding=(6, 4))
@@ -1451,7 +1548,7 @@ def apply_style(root: tk.Misc) -> None:
 
     # The switch next to each "Open screen" button.
     root.switches = [make_switch(root, c["card"], color, on)
-                     for color, on in ((c["line"], False), (c["accent"], True))]
+                     for color, on in ((c["outline"], False), (c["accent"], True))]
     style.element_create("Switch.indicator", "image", root.switches[0], ("selected", root.switches[1]))
     style.layout("Switch.TCheckbutton", [("Checkbutton.padding", {"sticky": "nswe", "children": [
         ("Switch.indicator", {"side": "left", "sticky": ""}),
@@ -1498,42 +1595,55 @@ def duration(seconds: float) -> str:
     return f"for {minutes // 60} h {minutes % 60:02d} min"
 
 
+def _wrap_to_width(event):
+    """Wrap within the allocated column, even for an unbroken display name."""
+    width = max(event.width - 4, 48)
+    if str(event.widget.cget("wraplength")) != str(width):
+        event.widget.configure(wraplength=width)
+
+
 class Row:
     """A row of the window: a display with its status and its buttons."""
 
     def __init__(self, app: "TunnelManagerApp", parent: ttk.Frame, index: int, disp: int):
         self.app, self.disp = app, disp
         px = app.px
-        pad = {"pady": px(9)}
+        pad = {"pady": px(6 if app.compact else 10)}
         ttk.Frame(parent, style="Border.TFrame", height=1).grid(    # row 0 has the titles of the columns
             row=index * 2 + 1, column=0, columnspan=7, sticky="ew")
         line = index * 2 + 2
 
         self.dot = ttk.Label(parent, style="Card.TLabel")
-        self.dot.grid(row=line, column=0, padx=(px(14), px(8)), **pad)
-
-        self.name = ttk.Label(parent, style="Name.TLabel")
-        self.name.grid(row=line, column=1, sticky="w", padx=(0, px(14)), **pad)
+        self.dot.grid(row=line, column=0, padx=(px(12), px(10)), **pad)
+        identity = ttk.Frame(parent, style="Card.TFrame")
+        identity.grid(row=line, column=1, sticky="ew", padx=(0, px(8)), **pad)
+        self.name = ttk.Label(identity, style="Name.TLabel", width=1, wraplength=px(112))
+        self.port = ttk.Label(identity, style="Column.TLabel", width=1, wraplength=px(112))
 
         status = ttk.Frame(parent, style="Card.TFrame")
         status.grid(row=line, column=2, sticky="ew", **pad)
-        self.text = ttk.Label(status, style="Status.TLabel", justify="left")
-        self.viewers = ttk.Label(status, style="Column.TLabel", justify="left", wraplength=px(240))
-        for label in (self.text, self.viewers):
+        self.text = ttk.Label(status, style="Status.TLabel", width=1, wraplength=px(220))
+        self.viewers = ttk.Label(status, style="Column.TLabel", width=1, wraplength=px(220))
+        for label in (self.name, self.port, self.text, self.viewers):
             label.pack(fill="x")
-            label.bind("<Configure>", lambda e: e.widget.configure(wraplength=max(e.width, 60)))
+            label.bind("<Configure>", _wrap_to_width)
 
-        self.screen = ttk.Button(parent, text="Open screen", style="Primary.TButton", width=12,
-                                 command=lambda: app.open_screen(disp))
-        self.screen.grid(row=line, column=3, padx=(px(10), px(8)), **pad)
+        video = ttk.Frame(parent, style="Card.TFrame")
+        video.grid(row=line, column=3, padx=px(8), **pad)
         self.compression = tk.BooleanVar(parent, app.compressed(disp))
-        self.switch = ttk.Checkbutton(parent, text="Compression", style="Switch.TCheckbutton",
+        self.switch = ttk.Checkbutton(video, text="H.265", style="Switch.TCheckbutton",
                                       variable=self.compression, command=lambda: app.compression_clicked(disp))
-        self.switch.grid(row=line, column=4, padx=(0, px(14)), **pad)
-        self.tunnel = ttk.Button(parent, width=12, command=lambda: app.toggle_tunnel(disp))
-        self.tunnel.grid(row=line, column=5, **pad)
-        self.more = ttk.Button(parent, text="⋯", style="More.TButton", command=self.open_menu)
-        self.more.grid(row=line, column=6, padx=(px(6), px(12)), **pad)
+        self.switch.grid(row=0, column=0)
+        self.route = ttk.Label(video, style="Route.TLabel")
+        self.route.grid(row=1, column=0)
+        self.tunnel = ttk.Button(parent, style="Tunnel.TButton", width=12,
+                                 command=lambda: app.toggle_tunnel(disp))
+        self.tunnel.grid(row=line, column=4, padx=(px(6), px(8)), **pad)
+        self.screen = ttk.Button(parent, text="Open screen", style="Open.TButton", width=12,
+                                 command=lambda: app.open_screen(disp))
+        self.screen.grid(row=line, column=5, **pad)
+        self.more = ttk.Button(parent, text="•••", style="More.Tunnel.TButton", command=self.open_menu)
+        self.more.grid(row=line, column=6, padx=(px(7), px(12)), **pad)
 
     def open_menu(self) -> None:
         app, disp = self.app, self.disp
@@ -1550,17 +1660,27 @@ class Row:
     def render(self) -> None:
         app, disp = self.app, self.disp
         name = app.settings["names"].get(str(disp), "")
-        self.name.configure(text=f"Display :{disp}" + (f"  {name}" if name else ""))
+        self.name.configure(text=name or f"Display :{disp}")
+        self.port.configure(text=(f":{disp}  ·  " if name else "") + f"Port {port_for(disp)}")
 
         color, text, button, enabled, error = app.describe(disp)
         if app.viewers is None:
-            names = "Unavailable" if app.viewers_failed else "—"
+            viewers = "Checking viewers…" if app.checking_viewers else "Viewers unavailable"
         else:
-            names = ", ".join(app.viewers[disp]) or "Nobody"
-        self.viewers.configure(text=f"Viewing · {names}",
+            names = ", ".join(app.viewers[disp])
+            viewers = f"Viewing · {names}" if names else "No viewers"
+        self.viewers.configure(text=viewers,
                                foreground=COLORS["ok" if app.viewers and app.viewers[disp] else "muted"])
+        route = app.media_label(disp)
+        self.route.configure(text=route)
+        if route:
+            self.route.grid()
+            text = text.removesuffix(" Screen open, compressed.").removesuffix(" Screen open.")
+        else:
+            self.route.grid_remove()
         self.dot.configure(image=app.dots[color])
-        self.text.configure(text=text, style="Error.TLabel" if error else "Status.TLabel")
+        tone = "error" if error else "text" if color == "idle" else color
+        self.text.configure(text=text, foreground=COLORS[tone])
         self.tunnel.configure(text=button, state="normal" if enabled else "disabled")
 
 
@@ -1607,7 +1727,8 @@ class TunnelManagerApp:
         master.iconphoto(True, self.icon)
         apply_style(master)
         self.scale = master.winfo_fpixels("1i") / 96
-        self.dots = {name: make_dot(master, COLORS["card"], COLORS[name], self.px(12))
+        self.compact = master.winfo_screenwidth() < self.px(940) or master.winfo_screenheight() < self.px(740)
+        self.dots = {name: _display_icon(master, self.px(30 if self.compact else 36), name)
                      for name in ("idle", "ok", "busy", "error")}
         self.timers = {}
         self._build()
@@ -1639,33 +1760,38 @@ class TunnelManagerApp:
     # ── building ──
     def _build(self) -> None:
         px = self.px
-        outer = ttk.Frame(self.master, padding=px(16))
+        gap = px(10 if self.compact else 16)
+        outer = ttk.Frame(self.master, padding=gap)
         outer.pack(fill="both", expand=True)
         outer.columnconfigure(0, weight=1)
 
         head = ttk.Frame(outer)
-        head.grid(row=0, column=0, sticky="ew", pady=(0, px(12)))
+        head.grid(row=0, column=0, sticky="ew", pady=(0, gap))
         head.columnconfigure(0, weight=1)
         title = ttk.Frame(head)
         title.grid(row=0, column=0, sticky="w")
+        self.brand = _display_icon(self.master, px(36))
+        ttk.Label(title, image=self.brand).pack(side="left", padx=(0, px(8)))
         ttk.Label(title, text=APP_NAME, style="Title.TLabel").pack(side="left")
-        ttk.Label(title, text=f"v{updater.VERSION}", style="Muted.TLabel").pack(side="left", padx=px(10))
+        ttk.Label(title, text=f"v{updater.VERSION}", style="Version.TLabel").pack(side="left", padx=px(10))
         account = ttk.Frame(head)
-        account.grid(row=1, column=0, sticky="w", pady=(px(4), 0))
+        account.grid(row=1, column=0, columnspan=4, sticky="ew", pady=(px(4), 0))
+        account.columnconfigure(2, weight=1)
         ttk.Label(account, text="User", style="Muted.TLabel").grid(row=0, column=0, padx=(0, px(6)))
         self.user_button = ttk.Menubutton(account)
         self.user_button.grid(row=0, column=1)
         self.user_menu = tk.Menu(self.user_button, tearoff=False, postcommand=self._fill_user_menu)
         self.user_button.configure(menu=self.user_menu)
         self.user_var = tk.StringVar(self.master)
-        self.address = ttk.Label(account, style="Muted.TLabel")
-        self.address.grid(row=0, column=2, padx=(px(6), 0))
-        self.update_button = ttk.Button(head, text="Update…", command=self.check_updates)
-        self.update_button.grid(row=0, column=1, rowspan=2, padx=px(6))
-        self.rustdesk_button = ttk.Button(head, width=14, command=self.toggle_rustdesk)
-        self.rustdesk_button.grid(row=0, column=2, rowspan=2, padx=(px(14), px(6)))
-        ttk.Button(head, text="Required programs…", command=self.open_setup).grid(
-            row=0, column=3, rowspan=2)
+        self.address = ttk.Label(account, style="Muted.TLabel", width=1, wraplength=px(460))
+        self.address.grid(row=0, column=2, sticky="ew", padx=(px(6), 0))
+        self.address.bind("<Configure>", _wrap_to_width)
+        self.update_button = ttk.Button(head, text="Update…", style="Action.TButton", command=self.check_updates)
+        self.update_button.grid(row=0, column=1, padx=px(8))
+        self.rustdesk_button = ttk.Button(account, width=14, style="Action.TButton", command=self.toggle_rustdesk)
+        self.rustdesk_button.grid(row=0, column=3, padx=(px(8), 0))
+        ttk.Button(head, text="Required programs…", style="Action.TButton", command=self.open_setup).grid(
+            row=0, column=2)
 
         self.update_panel = ttk.Frame(head, style="Card.TFrame", padding=(px(12), px(8)))
         self.update_panel.grid(row=2, column=0, columnspan=4, sticky="ew", pady=(px(10), 0))
@@ -1678,70 +1804,104 @@ class TunnelManagerApp:
         self.cancel_button.grid(row=0, column=1, rowspan=2, padx=(px(14), 0))
         self.update_panel.grid_remove()
 
-        border = ttk.Frame(outer, style="Border.TFrame", padding=1)
-        border.grid(row=1, column=0, sticky="ew")
-        border.columnconfigure(0, weight=1)
-        card = ttk.Frame(border, style="Card.TFrame")
-        card.grid(row=0, column=0, sticky="ew")
-        card.columnconfigure(2, weight=1, minsize=px(250))
-        for column, span, text, left in ((0, 2, "Virtual display on the server", 14), (2, 1, "Status", 0),
-                                         (3, 2, "Its screen", 10), (5, 2, "SSH tunnel", 0)):
-            title = ttk.Label(card, text=text, style="Column.TLabel")
-            title.grid(row=0, column=column, columnspan=span, sticky="w", padx=(px(left), px(14)), pady=px(6))
-            if column == 0:
-                self.names_title = title
-        self.rows = {d: Row(self, card, i, d) for i, d in enumerate(DISPLAYS)}
-
         actions = ttk.Frame(outer)
-        actions.grid(row=2, column=0, sticky="ew", pady=(px(12), 0))
-        actions.columnconfigure(2, weight=1)
-        self.start_all_button = ttk.Button(actions, text="Open all tunnels", command=self.start_all)
-        self.start_all_button.grid(row=0, column=0)
-        self.stop_all_button = ttk.Button(actions, text="Close all tunnels", command=self.stop_all)
-        self.stop_all_button.grid(row=0, column=1, padx=px(6))
+        actions.grid(row=1, column=0, sticky="ew", pady=(0, px(8)))
+        actions.columnconfigure(1, weight=1)
+        ttk.Label(actions, text="Displays", style="Section.TLabel").grid(row=0, column=0)
+        self.tunnel_count = ttk.Label(actions, style="Muted.TLabel")
+        self.tunnel_count.grid(row=0, column=1, sticky="w", padx=px(10))
         self.auto_var = tk.BooleanVar(value=self.settings["auto_reconnect"])
-        ttk.Checkbutton(actions, text="Reconnect by itself if the line drops", variable=self.auto_var,
-                        command=self._auto_reconnect_changed).grid(row=0, column=3, sticky="e")
+        ttk.Checkbutton(actions, text="Auto reconnect", variable=self.auto_var,
+                        command=self._auto_reconnect_changed).grid(row=0, column=2, padx=gap)
+        self.start_all_button = ttk.Button(actions, text="Open all tunnels", style="Action.TButton",
+                                           command=self.start_all)
+        self.start_all_button.grid(row=0, column=3)
+        self.stop_all_button = ttk.Button(actions, text="Close all tunnels", style="Action.TButton",
+                                          command=self.stop_all)
+        self.stop_all_button.grid(row=0, column=4, padx=(px(8), 0))
+        self._display_table(outer)
 
-        speed = ttk.Frame(outer)
-        speed.grid(row=3, column=0, sticky="ew", pady=(px(12), 0))
-        ttk.Label(speed, text="Speed").grid(row=0, column=0, padx=(0, px(8)))
+        video = ttk.Frame(outer)
+        video.grid(row=3, column=0, sticky="ew", pady=(gap, 0))
+        video.columnconfigure(0, weight=4)
+        video.columnconfigure(1, weight=3)
+        transport = ttk.Frame(video)
+        transport.grid(row=0, column=0, sticky="new", padx=(0, gap))
+        speed = ttk.Frame(video)
+        speed.grid(row=0, column=1, sticky="new")
+
+        def choices(parent, title, labels, variable, changed):
+            items = {}
+            ttk.Label(parent, text=title, style="Section.TLabel").grid(
+                row=0, column=0, columnspan=len(labels), sticky="w", pady=(0, px(6)))
+            for i, (key, text) in enumerate(labels.items()):
+                parent.columnconfigure(i, weight=1)
+                item = ttk.Radiobutton(parent, text=text, variable=variable, value=key, style="Choice.Toolbutton",
+                                       command=changed)
+                item.grid(row=1, column=i, sticky="ew", padx=(px(5) if i else 0, 0))
+                items[key] = item
+            return items
+
+        selected = self.settings["transport"]
+        self.transport_var = tk.StringVar(value=selected if selected in TRANSPORTS else "auto")
+        self.transport_buttons = choices(transport, "Video transport", {k: v[0] for k, v in TRANSPORTS.items()},
+                                         self.transport_var, lambda: self.set_transport(self.transport_var.get()))
         chosen = self.settings["profile"]
         self.speed_var = tk.StringVar(value=chosen if chosen in PROFILES else "slow")
-        self.speed_buttons = {}
-        for i, (key, profile) in enumerate(PROFILES.items()):
-            button = ttk.Radiobutton(speed, text=profile.title, value=key, variable=self.speed_var,
-                                     style="Choice.Toolbutton", width=12, command=self._speed_chosen)
-            button.grid(row=0, column=1 + i, padx=(0, px(4)))
-            self.speed_buttons[key] = button
+        self.speed_buttons = choices(speed, "Line speed", {k: v.title for k, v in PROFILES.items()},
+                                     self.speed_var, self._speed_chosen)
+        self.transport_note = ttk.Label(transport, style="Muted.TLabel", width=1, wraplength=px(440))
+        self.transport_note.grid(row=2, column=0, columnspan=len(TRANSPORTS), sticky="ew", pady=(px(5), 0))
+        self.transport_note.bind("<Configure>", _wrap_to_width)
+        speed_note = ttk.Label(speed, style="Muted.TLabel")
+        speed_note.grid(row=2, column=0, columnspan=len(PROFILES), sticky="w", pady=(px(5), 0))
 
-        speed.columnconfigure(4, weight=1)
-        self.controls_button = ttk.Button(speed, text="Full screen controls…", command=self.open_controls)
-        self.controls_button.grid(row=0, column=5, sticky="e")
+        def update_note(*_):
+            self.transport_note.configure(text=TRANSPORTS[self.transport_var.get()][1])
+            speed_note.configure(text=f"H.265 limit of {PROFILES[self.speed_var.get()].mbit} Mbit/s")
 
-        options = ttk.Frame(outer)
-        options.grid(row=4, column=0, sticky="ew", pady=(px(10), 0))
-        options.columnconfigure(4, weight=1)
+        self.transport_var.trace_add("write", update_note)
+        self.speed_var.trace_add("write", update_note)
+        update_note()
+
+        viewer = ttk.Frame(outer)
+        viewer.grid(row=4, column=0, sticky="ew", pady=(gap, 0))
+        viewer.columnconfigure(1, weight=1)
+        ttk.Separator(viewer).grid(row=0, column=0, columnspan=4, sticky="ew", pady=(0, px(8)))
+        ttk.Label(viewer, text="Viewer", style="Section.TLabel").grid(row=1, column=0, sticky="w")
+        ttk.Label(viewer, text="Turn off H.265 for classic VNC.", style="Muted.TLabel").grid(
+            row=1, column=1, sticky="w", padx=px(10))
+        self.controls_button = ttk.Button(viewer, text="Full screen controls…", style="Action.TButton",
+                                          command=self.open_controls)
+        self.controls_button.grid(row=1, column=2, padx=(0, px(8)))
+        self.log_button = ttk.Button(viewer, text="Show log", style="Action.TButton", width=9, command=self.toggle_log)
+        self.log_button.grid(row=1, column=3)
+        options = ttk.Frame(viewer)
+        options.grid(row=2, column=0, columnspan=4, sticky="ew", pady=(px(7), 0))
+        columns = 3 if self.compact else 5
+
+        def option(widget, index):
+            row, col = divmod(index, columns)
+            options.columnconfigure(col, weight=1)
+            widget.grid(row=row, column=col, sticky="w", padx=(0, px(6)))
+
         self.view_only_var = tk.BooleanVar(value=self.settings["view_only"])
         self.fullscreen_var = tk.BooleanVar(value=self.settings["fullscreen"])
         self.fit_var = tk.BooleanVar(value=self.settings["fit"])
         for i, (text, key, var) in enumerate((("View only", "view_only", self.view_only_var),
                                               ("Full screen", "fullscreen", self.fullscreen_var),
                                               ("Fit to monitor", "fit", self.fit_var))):
-            ttk.Checkbutton(options, text=text, variable=var,
-                            command=lambda key=key, var=var: self._save(key, var.get())
-                            ).grid(row=0, column=i, padx=(0, px(14)))
+            option(ttk.Checkbutton(options, text=text, variable=var,
+                                   command=lambda key=key, var=var: self._save(key, var.get())), i)
         self.cursor_var = tk.BooleanVar(value=self.settings["show_remote_cursor"])
         self.cursor_button = ttk.Checkbutton(options, text="Show remote cursor",
                                              variable=self.cursor_var, command=self._cursor_changed)
-        self.cursor_button.grid(row=0, column=3, sticky="w", padx=(0, px(14)))
+        option(self.cursor_button, 3)
         self.independent_var = tk.BooleanVar(value=self.settings["independent_pointers"])
         self.independent_button = ttk.Checkbutton(options, text="Independent pointers",
                                                   variable=self.independent_var, command=self._independent_changed)
-        self.independent_button.grid(row=0, column=4, sticky="w")
+        option(self.independent_button, 4)
         self._cursor_state()
-        self.log_button = ttk.Button(options, text="Show log", width=9, command=self.toggle_log)
-        self.log_button.grid(row=0, column=5, sticky="e", padx=(px(14), 0))
 
         self.log_frame = ttk.Frame(outer)
         self.log_frame.columnconfigure(0, weight=1)
@@ -1760,24 +1920,108 @@ class TunnelManagerApp:
                    ).grid(row=1, column=0, sticky="w", pady=(px(6), 0))
         outer.rowconfigure(5, weight=1)
 
-        self.master.update_idletasks()
-        self.base_width = self.master.winfo_reqwidth()
-        self.rows_width = border.winfo_reqwidth() + 2 * px(16) - self._names_width()
         self.shown = None
 
-    def _names_width(self) -> int:
-        """Of the first two columns: the dots and the names, under their title."""
-        px, rows = self.px, self.rows.values()
-        return max(self.names_title.winfo_reqwidth() + 2 * px(14),
-                   *(row.dot.winfo_reqwidth() + row.name.winfo_reqwidth() + 2 * px(14) + px(8) for row in rows))
+    def _display_table(self, outer):
+        """Only the display list scrolls. Its toolbar and viewer controls remain in reach."""
+        px = self.px
+        border = ttk.Frame(outer, style="Border.TFrame", padding=1)
+        border.grid(row=2, column=0, sticky="nsew")
+        border.columnconfigure(0, weight=1)
+        border.rowconfigure(0, weight=1)
+        width = min(px(760 if self.compact else 920), self.master.winfo_screenwidth() - px(56))
+        canvas = self.table_canvas = tk.Canvas(border, width=width, height=px(260), highlightthickness=0,
+                                                bd=0, background=COLORS["card"], yscrollincrement=1)
+        border.configure(width=width+2, height=px(260)+2)
+        canvas.place(x=1, y=1, relwidth=1, relheight=1, width=-2, height=-2)
+        vertical = ttk.Scrollbar(border, orient="vertical", command=canvas.yview)
+        horizontal = ttk.Scrollbar(border, orient="horizontal", command=canvas.xview)
+        canvas.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
+        card = self.table = ttk.Frame(canvas, style="Card.TFrame")
+        inside = canvas.create_window(0, 0, window=card, anchor="nw")
+        card.columnconfigure(1, weight=1, minsize=px(108 if self.compact else 128))
+        card.columnconfigure(2, weight=3, minsize=px(154 if self.compact else 220))
+        card.columnconfigure(3, minsize=px(112))
+        for column, title in ((0, "Display"), (2, "Status and viewers"), (3, "Compression"),
+                              (4, "SSH tunnel"), (5, "Screen")):
+            ttk.Label(card, text=title, style="Heading.TLabel").grid(
+                row=0, column=column, columnspan=2 if column == 0 else 1,
+                sticky="w" if column < 3 else "", padx=(px(14) if not column else 0, 0), pady=px(7))
+        self.rows = {d: Row(self, card, i, d) for i, d in enumerate(DISPLAYS)}
+        for i in range(len(DISPLAYS)):
+            card.rowconfigure(i * 2 + 2, weight=1)
+
+        # Scrollbars live inside a fixed viewport. Changing their visibility
+        # must not resize the top-level window or trigger a new layout cycle.
+        layout = None
+
+        def resize(_=None):
+            nonlocal layout
+            w, h = border.winfo_width() - 2, border.winfo_height() - 2
+            if min(w, h) <= 1:
+                return
+            rw, rh = card.winfo_reqwidth(), card.winfo_reqheight()
+            vx, hy = vertical.winfo_reqwidth(), horizontal.winfo_reqheight()
+            show_v, show_h = rh > h, rw > w
+            show_h = show_h or (show_v and rw > w - vx)
+            show_v = show_v or (show_h and rh > h - hy)
+            width, height = max(w - vx * show_v, rw), max(h - hy * show_h, rh)
+            if layout == (width, height, show_v, show_h):
+                return
+            layout = (width, height, show_v, show_h)
+            canvas.itemconfigure(inside, width=width, height=height)
+            canvas.configure(scrollregion=(0, 0, width, height))
+            if show_v:
+                vertical.place(relx=1, x=-1, y=1, relheight=1, height=-2-hy*show_h, anchor="ne")
+            else:
+                vertical.place_forget()
+                canvas.yview_moveto(0)
+            if show_h:
+                horizontal.place(x=1, rely=1, y=-1, relwidth=1, width=-2-vx*show_v, anchor="sw")
+            else:
+                horizontal.place_forget()
+                canvas.xview_moveto(0)
+            canvas.place_configure(width=-2-vx*show_v, height=-2-hy*show_h)
+
+        def scroll(event):
+            if str(event.widget).startswith(str(canvas)):
+                up = event.num == 4 or event.delta > 0
+                canvas.yview_scroll(-px(42) if up else px(42), "units")
+
+        def reveal(event):
+            widget = event.widget
+            if str(widget).startswith(str(card)):
+                x = widget.winfo_rootx() - canvas.winfo_rootx()
+                y = widget.winfo_rooty() - canvas.winfo_rooty()
+                dx = min(0, x) + max(0, x + widget.winfo_width() - canvas.winfo_width())
+                dy = min(0, y) + max(0, y + widget.winfo_height() - canvas.winfo_height())
+                if dx:
+                    canvas.xview_moveto((canvas.canvasx(0) + dx) / card.winfo_width())
+                if dy:
+                    canvas.yview_moveto((canvas.canvasy(0) + dy) / card.winfo_height())
+
+        self._resize_table = resize
+        border.bind("<Configure>", resize)
+        card.bind("<Configure>", resize)
+        for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            self.master.bind(sequence, scroll, add="+")
+        self.master.bind("<FocusIn>", reveal, add="+")
 
     def _fit(self) -> None:
-        """Update the smallest size: long names and messages must not cover the buttons."""
+        """Fit the list to its content, leaving room for the log on short monitors."""
+        outer = self.log_frame.master
+        outer.rowconfigure(2, weight=0 if self.log_open else 1)
+        outer.rowconfigure(5, weight=1 if self.log_open else 0)
         self.master.update_idletasks()
-        height = self.master.winfo_reqheight()
-        if self.log_open:           # the log can shrink, the rest cannot
-            height -= self.log_frame.winfo_reqheight() - self.px(120)
-        self.master.minsize(max(self.base_width, self.rows_width + self._names_width()), height)
+        fixed = self.master.winfo_reqheight() - self.table_canvas.winfo_reqheight()
+        if self.log_open:
+            fixed -= self.log_frame.winfo_reqheight() - self.px(140)
+        available = max(self.px(100), self.master.winfo_screenheight() - self.px(84) - fixed)
+        height = min(available, self.table.winfo_reqheight())
+        self.table_canvas.configure(height=height)
+        self.table_canvas.master.configure(height=height + 2)
+        self._resize_table()
+        self.master.minsize(self.master.winfo_reqwidth(), fixed + height)
 
     def _save(self, key: str, value) -> None:
         before = self.settings.problem
@@ -1962,7 +2206,7 @@ class TunnelManagerApp:
 
     def _cursor_changed(self) -> None:
         on = self.cursor_var.get()
-        if on and video_libraries_missing():
+        if on and media.FROZEN and video_libraries_missing():
             self.cursor_var.set(False)
             messagebox.showerror(APP_NAME, "The remote cursor needs the built-in viewer.\n\n"
                                  f"{system.PIP} install av pygame-ce", parent=self.master)
@@ -1978,7 +2222,7 @@ class TunnelManagerApp:
     def _independent_changed(self) -> None:
         on = self.independent_var.get()
         displays = [d for d in DISPLAYS if self._screen(d)]
-        if on and video_libraries_missing():
+        if on and media.FROZEN and video_libraries_missing():
             self.independent_var.set(False)
             messagebox.showerror(APP_NAME, "Independent pointers need the built-in viewer.\n\n"
                                  f"{system.PIP} install av pygame-ce", parent=self.master)
@@ -1994,6 +2238,23 @@ class TunnelManagerApp:
     def _need_own_tunnel(self) -> None:
         messagebox.showerror(APP_NAME, "Independent pointers need SSH. Close the external tunnel and open "
                              "the display here, or turn off Independent pointers.", parent=self.master)
+
+    def set_transport(self, key: str) -> None:
+        if key in media.ROUTES and self.settings["transport"] != key:
+            self._save("transport", key)
+            self._reopen(d for d in DISPLAYS if self._screen(d) and self.compressed(d))
+
+    def media_label(self, disp: int) -> str:
+        screen = self._screen(disp)
+        if not screen:
+            return ""
+        if not screen.internal:
+            return "TightVNC"
+        label = media.status(self.settings.path, disp, screen.media_id)
+        if label and screen.last_media != label:
+            screen.last_media = label
+            self.log(f":{disp} {label}")
+        return label or "Connecting…"
 
     def _speed_chosen(self) -> None:
         key = self.speed_var.get()
@@ -2412,6 +2673,9 @@ class TunnelManagerApp:
     def render(self) -> None:
         for row in self.rows.values():
             row.render()
+        count = sum(self.status[d].state == OPEN for d in DISPLAYS)
+        self.tunnel_count.configure(text=f"{count} of {len(DISPLAYS)} tunnels open",
+                                    foreground=COLORS["ok" if count else "muted"])
         rustdesk = self.route.rustdesk
         through = bool(rustdesk.proc or rustdesk.signing)
         self.user_button.configure(text=self.settings.user() or "Choose…")
@@ -2428,7 +2692,9 @@ class TunnelManagerApp:
         startable = any(not self.is_active(d) and d not in self.foreign for d in DISPLAYS)
         self.start_all_button.configure(state="normal" if startable else "disabled")
         self.stop_all_button.configure(state="normal" if active or self.start_queue else "disabled")
-        shown = [(row.name.cget("text"), row.text.cget("text"), row.viewers.cget("text")) for row in self.rows.values()]
+        shown = [(row.name.cget("text"), row.text.cget("text"), row.viewers.cget("text"),
+                  row.route.cget("text")) for row in self.rows.values()]
+        shown.append((self.user_button.cget("text"), self.address.cget("text"), through))
         if shown != self.shown:
             self.shown = shown
             self._fit()
@@ -2566,7 +2832,7 @@ class TunnelManagerApp:
 
     def _can_open(self, disp: int) -> bool:
         """Is there what it takes to open this display, with or without compression?"""
-        libraries = "" if not video_libraries_missing() else (
+        libraries = "" if not media.FROZEN or not video_libraries_missing() else (
             f" two Python libraries. Install them with:\n\n{system.PIP} install av pygame-ce\n\n"
             "The program in a single file already has them inside.")
         if libraries and builtin_viewer(self.settings, False):
@@ -2588,9 +2854,6 @@ class TunnelManagerApp:
                                        parent=self.master):
                 return False
             self.set_compression(disp, False)
-        if not builtin_viewer(self.settings, False) and not find_tool(VIEWER, self.settings):
-            self.open_setup()
-            return False
         return True
 
     def open_screen(self, disp: int) -> None:
@@ -2616,11 +2879,14 @@ class TunnelManagerApp:
         settings, compressed = self.settings, self.compressed(disp)
         profile = PROFILES.get(settings["profile"], PROFILES["slow"])
         try:
-            internal = builtin_viewer(settings, compressed)
+            media_id = os.urandom(8).hex()
+            viewer = "" if builtin_viewer(settings, compressed) else find_tool(VIEWER, settings)
+            internal = not viewer
             if internal:
                 options = {
                     "disp": disp, "vnc_port": port_for(disp), "name": settings["names"].get(str(disp), ""),
                     "compressed": compressed, "profile": settings["profile"],
+                    "media_id": media_id, "transport": settings["transport"],
                     "show_remote_cursor": settings["show_remote_cursor"],
                     "independent_pointers": settings["independent_pointers"],
                     "user": settings.login()[0], "users": settings.users(), "settings": str(settings.path),
@@ -2635,10 +2901,6 @@ class TunnelManagerApp:
                 proc = subprocess.Popen(video_command(options), **system.POPEN, **system.own_copy())
                 self.job.add(proc)
             else:
-                viewer = find_tool(VIEWER, settings)
-                if not viewer:
-                    self.open_setup()
-                    return
                 proc = subprocess.Popen(viewer_command(viewer, disp, profile, settings["view_only"],
                                                        settings["fullscreen"], settings["fit"]))
         except OSError as exc:
@@ -2649,7 +2911,7 @@ class TunnelManagerApp:
         if place:
             kind = system.VIDEO_WINDOW_CLASS if internal else "tvnviewer-session-window"
             place = kind, place[1]
-        self.screens[disp] = Screen(compressed, proc, time.monotonic(), place, internal=internal)
+        self.screens[disp] = Screen(compressed, proc, time.monotonic(), place, internal=internal, media_id=media_id)
         self._later("check_viewers", 3000, self._refresh_viewers)
         self.log(f":{disp} opening the screen" + (", compressed" if compressed else ""))
         self.render()
@@ -3200,11 +3462,17 @@ def main() -> None:
         try:
             import video_window
             import pointer_session
-            compile(pointer_session.SERVER.read_bytes(), "mpx_server.py", "exec")
+            import wolf_stream
+            import udp_video
+            for helper in (pointer_session.SERVER, udp_video.SERVER, APP_DIR / "wolf_x11.py"):
+                compile(helper.read_bytes(), helper.name, "exec")
             if updater.FROZEN:
                 import av
                 import rfb_images
+                from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+                AESGCM.generate_key(256)
                 av.Codec("hevc", "r")
+                subprocess.run([wolf_stream.receiver(), "--check"], timeout=8, check=True, **system.POPEN)
                 if not (TOOLS_DIR / PLINK.exe).is_file() or not (
                         TOOLS_DIR / system.RUSTDESK_ARCHIVE.format(RUSTDESK_VERSION)).is_file():
                     sys.exit(1)

@@ -1,0 +1,23 @@
+VTM Moonlight receiver
+
+This separate client executable and the changes to Moonlight are distributed
+under the GNU General Public License, version 3. There is no warranty. See
+LICENSES.txt for the license text and third-party acknowledgments.
+
+The source archive vtm-moonlight-source.zip includes the original library
+sources, receiver.cpp, build.py, CMakeLists.txt and BUILD.md. Get the archive
+alongside the corresponding VNC Tunnel Manager release.
+
+Moonlight common C library and contributors
+https://github.com/moonlight-stream/moonlight-common-c
+Revision 44e770af3c04c440bca21856785bde3e936bf163
+GNU GPL version 3 with upstream App Store distribution exception
+
+VTM modifications dated 2027-01-02 disable the input stream and automatic
+mouse movement, preserve Wolf's RTSP session identifier at all bitrates
+and check for cancellation during TCP and RTSP waits. The build script
+applies these changes to a private build copy.
+
+ENet, nanors and associated code are included at the library's recorded
+revisions. Linux uses system OpenSSL and Expat. Windows links OpenSSL and
+Expat from vcpkg and includes the packages' copyright notices.

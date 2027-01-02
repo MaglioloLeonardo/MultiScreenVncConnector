@@ -498,7 +498,7 @@ class Reports:
         return rows is not None
 
 
-def serve(pointers):
+def serve(pointers, clipboard=None):
     # A stalled reader must not strand a pressed button or block cleanup.
     os.set_blocking(1, False)
     reports = Reports()
@@ -509,6 +509,8 @@ def serve(pointers):
     while now < deadline:
         if now >= next_frame:
             rows = pointers.snapshot()
+            if clipboard and not reports.pending:
+                reports.pending = clipboard.take()
             if reports.flush(rows if rows != previous or now - last_report >= 2 else None):
                 previous, last_report = rows, now
             next_frame = now + 0.05
@@ -517,9 +519,13 @@ def serve(pointers):
             if not data:
                 return
             *lines, pending = (pending + data).split(b"\n")
-            if len(pending) > 40:
+            if len(pending) > (350000 if clipboard else 40):
                 raise ValueError("invalid input")
             for index, line in enumerate(lines):
+                if clipboard and line.startswith(b"c "):
+                    if pointers.id:
+                        clipboard.put(line[2:])
+                    continue
                 if line != b"." and not pointers.input(line, last=index + 1 == len(lines)):
                     reports.unmapped = True
             pointers.sync(pointers.display, 0)
