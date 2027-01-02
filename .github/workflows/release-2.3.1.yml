@@ -1,0 +1,296 @@
+name: VNC Tunnel Manager 2.3.1 for Windows and Linux
+on:
+  push:
+    branches: [publish/pointers-2.3.1]
+    paths: ['.github/workflows/release-2.3.1.yml']
+permissions:
+  contents: read
+env:
+  SOURCE: 'e9916d3583bcc349662372c609af43ff51fd75bf'
+  BASE: '62abae47483de1fcc4bd930a1bf4dc885bf4b25d'
+  EXPECTED_TREE: '17ae66fb8677842f15eef20acdd296e2e26c0ed4'
+concurrency:
+  group: vnc-release-2-3-1
+  cancel-in-progress: false
+jobs:
+  packages:
+    env:
+      SDL_VIDEODRIVER: dummy
+      PYGAME_HIDE_SUPPORT_PROMPT: '1'
+    if: github.repository == 'MaglioloLeonardo/MultiScreenVncConnector'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2022
+            name: Windows
+            binary: dist/VNC.Tunnel.Manager.exe
+          - os: ubuntu-22.04
+            name: Linux
+            binary: vnc-tunnel-manager
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Check exact source commit and tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = "$SOURCE"
+          test "$(git rev-parse HEAD^^)" = "$BASE"
+          git switch --detach "$SOURCE"
+          test "$(git rev-parse HEAD^{tree})" = "$EXPECTED_TREE"
+          git diff --check "$BASE" HEAD
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        if: runner.os == 'Windows'
+        with:
+          python-version: '3.12'
+      - name: Test Windows and build the executable
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          python -m pip install --only-binary=:all: pyinstaller av pygame-ce
+          if ($LASTEXITCODE -ne 0) { throw 'Dependency installation failed' }
+          .\windows\check.ps1
+      - name: Build Linux and run checks
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -eu
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends python3-venv python3-tk libpython3.10 binutils xdotool imagemagick xvfb xauth libxi6 libxtst6 xinput tigervnc-standalone-server
+          export WORK="$RUNNER_TEMP/packaging"
+          sh linux/build.sh
+          ./vnc-tunnel-manager --check-install 2.3.1
+          export PYTHONPATH="$PWD/tests:$PWD" SDL_VIDEODRIVER=dummy PYGAME_HIDE_SUPPORT_PROMPT=1
+          "$WORK/venv/bin/python" -B -m unittest -v test_controls test_windows test_updates test_displays test_pointers test_tunnel.Messages test_tunnel.SavedSettings test_tunnel.Unchanged test_rustdesk.SavedFile test_connection.File test_images.Decoder test_images.Session test_tunnel.RealPlink.test_opens_and_frees_the_port test_tunnel.RealPlink.test_no_reconnect_when_switched_off test_tunnel.RealPlink.test_reconnects_after_a_drop
+      - name: Test separate keyboards and simultaneous drags over Xvfb and TigerVNC
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -eu
+          export PYTHONPATH="$PWD/tests:$PWD" VTM_TEST_MPX=1
+          xvfb-run -a /usr/bin/python3 -B -m unittest -v test_mpx
+          set -eu
+          d=$(mktemp -d)
+          export HOME="$d" DISPLAY=:4912 XAUTHORITY="$d/.Xauthority"
+          test ! -e /tmp/.X11-unix/X4912
+          touch "$XAUTHORITY"
+          xauth add "$DISPLAY" . "$(mcookie)"
+          export VTM_TEST_VNC_SOCKET="$d/vnc.sock"
+          Xtigervnc "$DISPLAY" -auth "$XAUTHORITY" -nolisten tcp -localhost -rfbport -1 -rfbunixpath "$VTM_TEST_VNC_SOCKET" -SecurityTypes None -geometry 1024x768 -noreset >"$d/test.log" 2>&1 &
+          p=$!
+          trap 'kill "$p" 2>/dev/null || true' EXIT
+          sleep .5
+          if ! kill -0 "$p"; then tail -20 "$d/test.log"; exit 1;fi
+          xinput list
+          /usr/bin/python3 -B -m unittest -v test_mpx
+      - name: Time the UI refresh over SSH to a local test server
+        shell: bash
+        run: |
+          set -eu
+          if [ "$RUNNER_OS" = Linux ]; then
+              run=(xvfb-run -a /usr/bin/python3)
+          else
+              run=(python)
+          fi
+          "${run[@]}" -B - <<'PY'
+          import tempfile, time, sys
+          from pathlib import Path
+          from unittest import mock
+          sys.path.insert(0, "tests")
+          from test_tunnel import app, FakeSSHServer, tearDownModule
+
+          checks = []
+          def respond(command, stdout, stderr):
+              assert "/proc/net/tcp" in command
+              checks.append(time.monotonic())
+              if len(checks) == 1:
+                  stdout.write(b"VTM:user 102 alice\nVTM:user 102 bob\n")
+              elif len(checks) == 2:
+                  stdout.write(b"VTM:user 105 bob\n")
+              stdout.write(b"VTM:done\n")
+              return 0
+
+          with tempfile.TemporaryDirectory() as home, FakeSSHServer() as server:
+              server.run_command = respond
+              app.SERVER.ssh_port = server.port
+              settings = app.Settings(Path(home) / "settings.json")
+              settings["host_keys"] = {app.host_id(): server.fingerprint}
+              settings["user"] = "tester"
+              with mock.patch.object(app, "missing_tools", return_value=[]), mock.patch.object(app.TunnelManagerApp, "check_updates"):
+                  root = app.tk.Tk()
+                  win = app.TunnelManagerApp(root, settings)
+                  try:
+                      win.controls_button.invoke()
+                      root.update()
+                      dialog = next(c for c in root.winfo_children() if isinstance(c, app.tk.Toplevel) and c.title()=="Full screen controls")
+                      frame = dialog.winfo_children()[0]
+                      scale = next(c for c in frame.winfo_children() if isinstance(c, app.ttk.Scale))
+                      scale.set(45)
+                      root.update()
+                      assert app.Settings(settings.path)["controls"]["opacity"] == 45
+                      dialog.destroy()
+                      seen = []
+                      end = time.monotonic() + 14
+                      while time.monotonic() < end:
+                          root.update()
+                          if win.viewers is not None:
+                              labels = tuple(row.viewers.cget("text") for row in win.rows.values())
+                              if not seen or labels != seen[-1]:
+                                  seen.append(labels)
+                              if len(seen) == 3:
+                                  break
+                          time.sleep(0.01)
+                      print("SSH checks",len(checks),"observed rows",seen)
+                      assert len(checks) == 3 and len(seen) == 3
+                      assert "alice, bob" in seen[0][0] and "Nobody" in seen[1][0] and "bob" in seen[1][3]
+                      assert all("Nobody" in value for value in seen[2])
+                      print("Viewer poll interval in seconds", round(checks[2] - checks[1], 3))
+                      assert 4.5 <= checks[2] - checks[1] <= 5.5
+                  finally:
+                      win.quit()
+                      tearDownModule()
+          PY
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: VNC-Tunnel-Manager-${{ matrix.name }}-2.3.1
+          path: ${{ matrix.binary }}
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    needs: packages
+    if: github.repository == 'MaglioloLeonardo/MultiScreenVncConnector' && github.ref == 'refs/heads/publish/pointers-2.3.1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    permissions:
+      contents: write
+      actions: read
+    outputs:
+      source: ${{ steps.release.outputs.source }}
+      win_sha: ${{ steps.release.outputs.win_sha }}
+      linux_sha: ${{ steps.release.outputs.linux_sha }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Check exact source commit and tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = "$SOURCE"
+          test "$(git rev-parse HEAD^^)" = "$BASE"
+          git switch --detach "$SOURCE"
+          test "$(git rev-parse HEAD^{tree})" = "$EXPECTED_TREE"
+          git diff --check "$BASE" HEAD
+      - name: Verify the two packages, fast-forward main and publish v2.3.1
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          api="repos/$GITHUB_REPOSITORY"
+          test "$(gh api "$api/commits/main" --jq .sha)" = "$BASE"
+          test "$(gh api "$api/releases/latest" --jq .tag_name)" = v2.3.0
+          test "$(gh api "$api/git/matching-refs/tags/v2.3.1" --jq 'length')" = 0
+          assets=$(gh api "$api/actions/runs/$GITHUB_RUN_ID/artifacts")
+          mkdir "$RUNNER_TEMP/packages"
+          destination="$RUNNER_TEMP/packages"
+          for os in Windows Linux; do
+            name="VNC-Tunnel-Manager-$os-2.3.1"
+            record=$(jq -ce --arg name "$name" '[.artifacts[] | select(.name==$name and (.expired|not))] | select(length==1) | .[0]' <<< "$assets")
+            id=$(jq -r '.id' <<< "$record")
+            digest=$(jq -r '.digest' <<< "$record")
+            [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+            archive="$destination/$os.zip"
+            gh api "$api/actions/artifacts/$id/zip" > "$archive"
+            echo "${digest#sha256:}  $archive" | sha256sum --check
+            if [ "$os" = Windows ]; then file=VNC.Tunnel.Manager.exe; else file=vnc-tunnel-manager; fi
+            test "$(unzip -Z1 "$archive")" = "$file"
+            unzip -p "$archive" "$file" > "$destination/$file"
+            test -s "$destination/$file"
+          done
+          test "$(git write-tree)" = "$EXPECTED_TREE"
+          source="$SOURCE"
+          cd "$destination"
+          gh release create v2.3.1 VNC.Tunnel.Manager.exe vnc-tunnel-manager --repo "$GITHUB_REPOSITORY" --target "$source" --title "VNC Tunnel Manager 2.3.1" --notes "Fix missed clicks on controls shared by ordinary VNC and independent pointers. Coordinate competing taps within a window and keep simultaneous drags in separate windows. Reopen viewers after updating. Includes the 2.3.0 toolbar and shortcut settings." --draft
+          test "$(gh api "$api/commits/main" --jq .sha)" = "$BASE"
+          gh api --method PATCH "$api/git/refs/heads/main" -f sha="$source" -F force=false --silent
+          test "$(gh api "$api/commits/main" --jq .sha)" = "$source"
+          gh release edit v2.3.1 --repo "$GITHUB_REPOSITORY" --draft=false --latest
+          echo "source=$source" >> "$GITHUB_OUTPUT"
+          echo "win_sha=$(sha256sum VNC.Tunnel.Manager.exe | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "linux_sha=$(sha256sum vnc-tunnel-manager | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+  public-install:
+    needs: publish
+    env:
+      SOURCE: ${{ needs.publish.outputs.source }}
+      WIN_SHA: ${{ needs.publish.outputs.win_sha }}
+      LINUX_SHA: ${{ needs.publish.outputs.linux_sha }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, ubuntu-22.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: '62abae47483de1fcc4bd930a1bf4dc885bf4b25d'
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - name: Download and preflight the published release and sources without credentials
+        shell: python
+        run: |
+          import os, sys, tempfile, time
+          from pathlib import Path
+          sys.path.insert(0, os.getcwd())
+          import updater
+          assert not any(os.getenv(k) for k in ("GITHUB_TOKEN", "GH_TOKEN"))
+          assert updater.VERSION == "2.3.0"
+          for frozen in (True, False):
+              with tempfile.TemporaryDirectory(prefix="VNC test ") as tmp:
+                  root = Path(tmp).resolve()
+                  binary = "VNC Tunnel Manager.exe" if sys.platform == "win32" else "vnc-tunnel-manager"
+                  target = root / (binary if frozen else updater.ENTRY)
+                  target.write_bytes(b"old")
+                  settings = root / "settings.json"
+                  settings.write_bytes(b'{"profile":"fast"}')
+                  updater.VERSION = "2.3.0"
+                  for _ in range(6):
+                      update = updater.latest(frozen=frozen)
+                      if update and update.version == "2.3.1":
+                          break
+                      time.sleep(10)
+                  assert update and update.version == "2.3.1"
+                  if frozen:
+                      expected = os.environ["WIN_SHA"] if sys.platform == "win32" else os.environ["LINUX_SHA"]
+                      assert update.digest == expected
+                  else:
+                      assert update.path == "/archive/" + os.environ["SOURCE"] + ".zip"
+                  reports = []
+                  plan = updater.prepare(update, target, progress=lambda stage, count=0, total=0: reports.append((stage, count, total)))
+                  assert any(stage=="Downloading" and count>0 for stage,count,total in reports)
+                  assert reports[-1][0] == "Testing the new version…"
+                  assert target.read_bytes() == b"old"
+                  try:
+                      plan.replace()
+                  finally:
+                      plan.discard()
+                  assert target.read_bytes() != b"old"
+                  assert settings.read_bytes() == b'{"profile":"fast"}'
+                  if not frozen:
+                      assert (root / "viewer_controls.py").is_file()
+                  updater.VERSION = "2.3.1"
+                  assert updater.latest(frozen=frozen) is None
+                  print("Stable download, preflight, file replacement and version verified", target.name)
