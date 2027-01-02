@@ -1,0 +1,391 @@
+name: VNC Tunnel Manager 3.0.0 for Windows and Linux
+on:
+  push:
+    branches: [publish/wolf-3.0.0]
+    paths: ['.github/workflows/release-3.0.0.yml']
+permissions:
+  contents: read
+env:
+  SOURCE: '034af03651a0aedd3393f54fc25b52e2f019d91b'
+  BASE: 'e9916d3583bcc349662372c609af43ff51fd75bf'
+  EXPECTED_TREE: 'ca5f15afe28e4b01257cff63b26776ec808b6886'
+concurrency:
+  group: vnc-release-3-0-0
+  cancel-in-progress: false
+jobs:
+  packages:
+    env:
+      SDL_VIDEODRIVER: dummy
+      PYGAME_HIDE_SUPPORT_PROMPT: '1'
+    if: github.repository == 'MaglioloLeonardo/MultiScreenVncConnector'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2022
+            name: Windows
+            binary: dist/VNC.Tunnel.Manager.exe
+          - os: ubuntu-22.04
+            name: Linux
+            binary: vnc-tunnel-manager
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Check exact source commit and tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = "$SOURCE"
+          test "$(git rev-parse HEAD^^)" = "$BASE"
+          git switch --detach "$SOURCE"
+          test "$(git rev-parse HEAD^{tree})" = "$EXPECTED_TREE"
+          git diff --check "$BASE" HEAD
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        if: runner.os == 'Windows'
+        with:
+          python-version: '3.12'
+      - name: Install native Windows build dependencies
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install openssl:x64-windows-static expat:x64-windows-static
+      - name: Test Windows and build the executable
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          python -m pip install --only-binary=:all: pyinstaller av pygame-ce cryptography
+          if ($LASTEXITCODE -ne 0) { throw 'Dependency installation failed' }
+          .\windows\check.ps1
+      - name: Build Linux and run checks
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -eu
+          sudo apt-get -o Acquire::http::Timeout=15 -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Acquire::http::Timeout=15 -o Acquire::Retries=3 install -y --no-install-recommends python3-venv python3-tk libpython3.10 binutils xdotool imagemagick xvfb xauth libxi6 libxtst6 xinput tigervnc-standalone-server openbox build-essential cmake git libssl-dev libexpat1-dev x11-utils ffmpeg xclip python3-cryptography acl zip
+          export WORK="$RUNNER_TEMP/packaging"
+          sh linux/build.sh
+          ./vnc-tunnel-manager --check-install 3.0.0
+          export PYTHONPATH="$PWD/tests:$PWD" SDL_VIDEODRIVER=dummy PYGAME_HIDE_SUPPORT_PROMPT=1
+          "$WORK/venv/bin/python" -B -m unittest -v test_stream_routes test_udp_video test_wolf_server test_controls test_windows test_updates test_displays test_pointers test_tunnel.Messages test_tunnel.SavedSettings test_tunnel.Unchanged test_rustdesk.SavedFile test_connection.File test_images.Decoder test_images.Session test_tunnel.RealPlink.test_opens_and_frees_the_port test_tunnel.RealPlink.test_no_reconnect_when_switched_off test_tunnel.RealPlink.test_reconnects_after_a_drop
+          xvfb-run -a "$WORK/venv/bin/python" -B -m unittest -v test_stream_ui
+      - name: Test separate keyboards and simultaneous drags over Xvfb and TigerVNC
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -eu
+          export PYTHONPATH="$PWD/tests:$PWD" VTM_TEST_MPX=1
+          xvfb-run -a /usr/bin/python3 -B -m unittest -v test_mpx
+          set -eu
+          d=$(mktemp -d)
+          export HOME="$d" DISPLAY=:4912 XAUTHORITY="$d/.Xauthority"
+          test ! -e /tmp/.X11-unix/X4912
+          touch "$XAUTHORITY"
+          xauth add "$DISPLAY" . "$(mcookie)"
+          export VTM_TEST_VNC_SOCKET="$d/vnc.sock"
+          Xtigervnc "$DISPLAY" -auth "$XAUTHORITY" -nolisten tcp -localhost -rfbport -1 -rfbunixpath "$VTM_TEST_VNC_SOCKET" -SecurityTypes None -geometry 1024x768 -noreset >"$d/test.log" 2>&1 &
+          p=$!
+          trap 'kill "$p" 2>/dev/null || true' EXIT
+          sleep .5
+          if ! kill -0 "$p"; then tail -20 "$d/test.log"; exit 1;fi
+          xinput list
+          /usr/bin/python3 -B -m unittest -v test_mpx
+          "$RUNNER_TEMP/packaging/venv/bin/python" -B -m unittest -v test_udp_video.Loopback.test_control_and_capture_same_x11_display
+      - name: Verify the native toolbar, saved opacity, shortcut and minimize on both platforms
+        shell: bash
+        run: |
+          set -eu
+          export PYTHONPATH="$PWD"
+          unset SDL_VIDEODRIVER
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            xvfb-run -a bash -c 'openbox >/dev/null 2>&1 & sleep .7; "$RUNNER_TEMP/packaging/venv/bin/python" -B tests/check_native_viewer.py'
+          else
+            python -B tests/check_native_viewer.py
+          fi
+      - name: Time the UI refresh over SSH to a local test server
+        shell: bash
+        run: |
+          set -eu
+          if [ "$RUNNER_OS" = Linux ]; then
+              run=(xvfb-run -a /usr/bin/python3)
+          else
+              run=(python)
+          fi
+          "${run[@]}" -B - <<'PY'
+          import tempfile, time, sys
+          from pathlib import Path
+          from unittest import mock
+          sys.path.insert(0, "tests")
+          from test_tunnel import app, FakeSSHServer, tearDownModule
+
+          checks = []
+          def respond(command, stdout, stderr):
+              assert "/proc/net/tcp" in command
+              checks.append(time.monotonic())
+              if len(checks) == 1:
+                  stdout.write(b"VTM:user 102 alice\nVTM:user 102 bob\n")
+              elif len(checks) == 2:
+                  stdout.write(b"VTM:user 105 bob\n")
+              stdout.write(b"VTM:done\n")
+              return 0
+
+          with tempfile.TemporaryDirectory() as home, FakeSSHServer() as server:
+              begin=time.monotonic()
+              print("Starting manager", flush=True)
+              server.run_command = respond
+              app.SERVER.ssh_port = server.port
+              settings = app.Settings(Path(home) / "settings.json")
+              settings["host_keys"] = {app.host_id(): server.fingerprint}
+              settings["user"] = "tester"
+              with mock.patch.object(app, "missing_tools", return_value=[]), mock.patch.object(app.TunnelManagerApp, "check_updates"):
+                  root = app.tk.Tk()
+                  win = app.TunnelManagerApp(root, settings)
+                  print("Window ready after", round(time.monotonic()-begin,3), flush=True)
+                  seen = []
+                  on_refresh = win._viewers_ready
+                  def observe(*args):
+                      on_refresh(*args)
+                      labels = tuple(row.viewers.cget("text") for row in win.rows.values())
+                      if not seen or labels != seen[-1]:
+                          seen.append(labels)
+                      print("Refresh at", round(time.monotonic()-begin,3), labels, flush=True)
+                  win._viewers_ready = observe
+                  try:
+                      win.controls_button.invoke()
+                      root.update()
+                      dialog = next(c for c in root.winfo_children() if isinstance(c, app.tk.Toplevel) and c.title()=="Full screen controls")
+                      frame = dialog.winfo_children()[0]
+                      scale = next(c for c in frame.winfo_children() if isinstance(c, app.ttk.Scale))
+                      scale.set(45)
+                      root.update()
+                      assert app.Settings(settings.path)["controls"]["opacity"] == 45
+                      dialog.destroy()
+                      end = time.monotonic() + 16
+                      while time.monotonic() < end and len(seen) < 3:
+                          root.update()
+                          time.sleep(0.01)
+                      print("SSH checks",len(checks),"observed rows",seen)
+                      assert len(checks) == 3 and len(seen) == 3
+                      assert "alice, bob" in seen[0][0] and "No viewers" in seen[1][0] and "bob" in seen[1][3]
+                      assert all("No viewers" in value for value in seen[2])
+                      print("Viewer poll interval in seconds", round(checks[2] - checks[1], 3))
+                      assert 4.5 <= checks[2] - checks[1] <= 5.5
+                  finally:
+                      win.quit()
+                      tearDownModule()
+          PY
+      - name: Test multi-user streaming on a disposable Wolf gateway
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -eu
+          sudo useradd -m vtmguest
+          timeout 300 sudo bash server/install.sh --user "$USER" --user vtmguest --xvfb 102=800x600 --xvfb 103=640x480
+          export PYTHONPATH="$PWD/tests:$PWD" VTM_TEST_WOLF=1 VTM_TEST_GUEST=1
+          "$RUNNER_TEMP/packaging/venv/bin/python" -B -m unittest -v test_wolf_live
+      - name: Stage portable application and receiver
+        shell: bash
+        run: |
+          set -eu
+          mkdir release-files
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            cp dist/VNC.Tunnel.Manager.exe native/dist/vtm-moonlight.exe release-files/
+            cp native/dist/LICENSES.txt release-files/Moonlight-Licenses-Windows.txt
+          else
+            cp vnc-tunnel-manager native/build/vtm-moonlight-source.zip release-files/
+            cp native/dist/vtm-moonlight release-files/vtm-moonlight-linux-x64
+            cp native/dist/LICENSES.txt release-files/Moonlight-Licenses-Linux.txt
+            git archive --format zip --output=release-files/vtm-wolf-server-3.0.0.zip "$SOURCE" server/ wolf_x11.py mpx_server.py udp_sender.py
+          fi
+          sha256sum release-files/*
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: VNC-Tunnel-Manager-${{ matrix.name }}-3.0.0
+          path: release-files/
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    needs: packages
+    if: github.repository == 'MaglioloLeonardo/MultiScreenVncConnector' && github.ref == 'refs/heads/publish/wolf-3.0.0'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    permissions:
+      contents: write
+      actions: read
+    outputs:
+      source: ${{ steps.release.outputs.source }}
+      win_sha: ${{ steps.release.outputs.win_sha }}
+      linux_sha: ${{ steps.release.outputs.linux_sha }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Check exact source commit and tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = "$SOURCE"
+          test "$(git rev-parse HEAD^^)" = "$BASE"
+          git switch --detach "$SOURCE"
+          test "$(git rev-parse HEAD^{tree})" = "$EXPECTED_TREE"
+          git diff --check "$BASE" HEAD
+      - name: Verify the two packages, fast-forward main and publish v3.0.0
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          api="repos/$GITHUB_REPOSITORY"
+          test "$(gh api "$api/commits/main" --jq .sha)" = "$BASE"
+          test "$(gh api "$api/releases/latest" --jq .tag_name)" = v2.3.1
+          test "$(gh api "$api/git/matching-refs/tags/v3.0.0" --jq 'length')" = 0
+          assets=$(gh api "$api/actions/runs/$GITHUB_RUN_ID/artifacts")
+          mkdir "$RUNNER_TEMP/packages"
+          destination="$RUNNER_TEMP/packages"
+          for os in Windows Linux; do
+            name="VNC-Tunnel-Manager-$os-3.0.0"
+            record=$(jq -ce --arg name "$name" '[.artifacts[] | select(.name==$name and (.expired|not))] | select(length==1) | .[0]' <<< "$assets")
+            id=$(jq -r '.id' <<< "$record")
+            digest=$(jq -r '.digest' <<< "$record")
+            [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+            archive="$destination/$os.zip"
+            gh api "$api/actions/artifacts/$id/zip" > "$archive"
+            echo "${digest#sha256:}  $archive" | sha256sum --check
+            if [ "$os" = Windows ]; then
+              expected=(VNC.Tunnel.Manager.exe vtm-moonlight.exe Moonlight-Licenses-Windows.txt)
+            else
+              expected=(vnc-tunnel-manager vtm-moonlight-linux-x64 vtm-moonlight-source.zip vtm-wolf-server-3.0.0.zip Moonlight-Licenses-Linux.txt)
+            fi
+            diff -u <(printf '%s\n' "${expected[@]}" | sort) <(unzip -Z1 "$archive" | sort)
+            for file in "${expected[@]}"; do
+              unzip -p "$archive" "$file" > "$destination/$file"
+              test -s "$destination/$file"
+            done
+          done
+          test "$(git write-tree)" = "$EXPECTED_TREE"
+          source="$SOURCE"
+          cd "$destination"
+          files=(VNC.Tunnel.Manager.exe vnc-tunnel-manager vtm-moonlight.exe vtm-moonlight-linux-x64 vtm-moonlight-source.zip vtm-wolf-server-3.0.0.zip Moonlight-Licenses-{Linux,Windows}.txt)
+          sha256sum "${files[@]}" > SHA256SUMS.txt
+          gh release create v3.0.0 "${files[@]}" SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --target "$source" --title "VNC Tunnel Manager 3.0.0" --notes "Wolf streams existing Linux X11 desktops to the bundled Moonlight receiver on Windows and Linux. Auto mode tries Wolf first, then VNC with encrypted HEVC over UDP. The built-in viewer retains independent pointers, shared input, clipboard, per-display controls and saved preferences. Use Legacy SSH on TCP-only networks. Download VNC.Tunnel.Manager.exe or vnc-tunnel-manager. Server administrators should follow https://github.com/MaglioloLeonardo/MultiScreenVncConnector/blob/v3.0.0/server/README.md to configure Wolf on a trusted LAN or VPN. The other assets support source installations and redistribution." --draft
+          test "$(gh api "$api/commits/main" --jq .sha)" = "$BASE"
+          gh api --method PATCH "$api/git/refs/heads/main" -f sha="$source" -F force=false --silent
+          test "$(gh api "$api/commits/main" --jq .sha)" = "$source"
+          gh release edit v3.0.0 --repo "$GITHUB_REPOSITORY" --draft=false --latest
+          echo "source=$source" >> "$GITHUB_OUTPUT"
+          # Export the exact published receiver for offline source installations.
+          echo "Linux receiver SHA256 $(sha256sum vtm-moonlight-linux-x64 | cut -d' ' -f1)"
+          base64 -w 0 vtm-moonlight-linux-x64 | jq -Rs '{content: .,encoding: "utf-8"}' | gh api "$api/git/blobs" --method POST --input - --jq '.sha' | sed 's/^/Linux receiver base64 blob /' || echo "Offline export unavailable"
+          echo "win_sha=$(sha256sum VNC.Tunnel.Manager.exe | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "linux_sha=$(sha256sum vnc-tunnel-manager | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+  public-install:
+    needs: publish
+    env:
+      SOURCE: ${{ needs.publish.outputs.source }}
+      WIN_SHA: ${{ needs.publish.outputs.win_sha }}
+      LINUX_SHA: ${{ needs.publish.outputs.linux_sha }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, ubuntu-22.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 'e9916d3583bcc349662372c609af43ff51fd75bf'
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - name: Download and preflight the published release and sources without credentials
+        shell: python
+        run: |
+          import os, sys, tempfile, time
+          from pathlib import Path
+          sys.path.insert(0, os.getcwd())
+          import updater
+          assert not any(os.getenv(k) for k in ("GITHUB_TOKEN", "GH_TOKEN"))
+          assert updater.VERSION == "2.3.1"
+          for frozen in (True, False):
+              with tempfile.TemporaryDirectory(prefix="VNC test ") as tmp:
+                  root = Path(tmp).resolve()
+                  binary = "VNC Tunnel Manager.exe" if sys.platform == "win32" else "vnc-tunnel-manager"
+                  target = root / (binary if frozen else updater.ENTRY)
+                  target.write_bytes(b"old")
+                  settings = root / "settings.json"
+                  settings.write_bytes(b'{"profile":"fast"}')
+                  updater.VERSION = "2.3.1"
+                  for _ in range(6):
+                      update = updater.latest(frozen=frozen)
+                      if update and update.version == "3.0.0":
+                          break
+                      time.sleep(10)
+                  assert update and update.version == "3.0.0"
+                  if frozen:
+                      expected = os.environ["WIN_SHA"] if sys.platform == "win32" else os.environ["LINUX_SHA"]
+                      assert update.digest == expected
+                  else:
+                      assert update.path == "/archive/" + os.environ["SOURCE"] + ".zip"
+                  reports = []
+                  plan = updater.prepare(update, target, progress=lambda stage, count=0, total=0: reports.append((stage, count, total)))
+                  assert any(stage=="Downloading" and count>0 for stage,count,total in reports)
+                  assert reports[-1][0] == "Testing the new version…"
+                  assert target.read_bytes() == b"old"
+                  try:
+                      plan.replace()
+                  finally:
+                      plan.discard()
+                  assert target.read_bytes() != b"old"
+                  assert settings.read_bytes() == b'{"profile":"fast"}'
+                  if not frozen:
+                      assert (root / "viewer_controls.py").is_file()
+                      assert (root / "wolf_stream.py").is_file() and (root / "udp_sender.py").is_file()
+                      import subprocess
+                      subprocess.run([sys.executable, "-I", "-B", "-c",
+                                      "import sys, pathlib; sys.path.insert(0, str(pathlib.Path.cwd())); import wolf_stream as w; w.system.DATA_DIR = pathlib.Path.cwd() / 'cache'; assert w.receiver().is_file()"],
+                                      cwd=root, check=True, timeout=90)
+                  updater.VERSION = "3.0.0"
+                  assert updater.latest(frozen=frozen) is None
+                  print("Stable download, preflight, file replacement and version verified", target.name)
+
+  cleanup:
+    needs: public-install
+    if: github.repository == 'MaglioloLeonardo/MultiScreenVncConnector' && github.ref == 'refs/heads/publish/wolf-3.0.0'
+    permissions:
+      contents: write
+    runs-on: ubuntu-22.04
+    timeout-minutes: 4
+    steps:
+      - name: Remove only unchanged temporary verification branches created for these tests
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          remove_scratch() {
+            local branch=$1 expected=$2
+            [[ "$branch" == verify/* ]] && [[ "$expected" =~ ^[0-9a-f]{40}$ ]] || exit 1
+            test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$branch" --jq .object.sha)" = "$expected"
+            gh api --method DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$branch" --silent
+          }
+          remove_scratch verify/wolf-runtime-300 87ca0d65b912c6d9e0b80a43e62ab6287df2b206
+          remove_scratch verify/wolf-runtime2-300 d44a27495af62ff4ea560aa526ce69762ae042c0
+          remove_scratch verify/moonlight-300 eb4ba0d58be41faba90868818db9e23d9497e47f
+          remove_scratch verify/wolf-live-300-1 6b1f64e58ebfc7c1c5c33e461ed030283dd2d9b0
+          remove_scratch verify/wolf-live-300-2 7821adaaae1c2df217979fe3b35eb7ca63acbf86
+          remove_scratch verify/wolf-live-300-3 97623a56e632ed0f36f38f3dab38abb49edee252
+          remove_scratch verify/wolf-gui-300-1 96a68e7997eafd6434081cd501ed273759425016
+          remove_scratch verify/wolf-pack-300-1 76c86f4170874a0cb824ef10ae59b4f7f435600b
+          remove_scratch verify/wolf-proto-300-1 bda9a0a68c9eb3aaa68615879c51a6595a09e141
+          remove_scratch verify/wolf-proto-300-2 623580002f207e1b0827bcbbf669dc95e21f847f
+          remove_scratch verify/wolf-proto-300-3 63e9839a466f406469e8d09bafa64997af7c719e
