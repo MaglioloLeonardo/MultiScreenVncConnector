@@ -58,6 +58,37 @@ class WolfServer(unittest.TestCase):
                 with contextlib.redirect_stderr(io.StringIO()):
                     wolf.options(args)
 
+    def test_all_desktops_are_explicit_and_plan_checks_every_socket(self):
+        path = self.work / "source"
+        path.touch()
+        flags = ["--user", self.login, "--all-displays", str(path)]
+        args = wolf.options(flags)
+        self.assertEqual(args.x11, {"102": "2", "103": "3", "104": "4", "105": "5"})
+        self.assertEqual(args.screens, dict.fromkeys(args.x11, path))
+        for extra in (["--xvfb", "102=640x480"], ["--display", f"103={path}"]):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                wolf.options(flags + extra)
+        with (mock.patch.object(wolf, "read_cookie", return_value=os.urandom(16)) as cookies,
+              mock.patch.object(Path, "is_socket", return_value=True) as sockets,
+              contextlib.redirect_stdout(io.StringIO())):
+            wolf.plan(args)
+            self.assertEqual(cookies.call_args_list, [mock.call(str(n), path) for n in range(2, 6)])
+            sockets.side_effect = [True, False, True, True]
+            with self.assertRaisesRegex(ValueError, "VTM 103"):
+                wolf.plan(args)
+
+    def test_docker_snap_mounts_only_private_server_configuration_and_unix_relays(self):
+        template = wolf.compose("127.0.0.1", None, snap=True)
+        self.assertIn(f"{wolf.SNAP}/cfg:/run/vtm-config:ro", template)
+        self.assertIn(f"{wolf.SNAP}/x11:/tmp/.X11-unix:ro", template)
+        for text in ("/etc/vtm-wolf/", "/users", "docker.sock", "privileged:", "network_mode:"):
+            self.assertNotIn(text, template)
+        with mock.patch.object(Path, "is_file", return_value=True):
+            units = wolf.relay_units()
+        self.assertIn("SocketMode=0600", units["socket"])
+        self.assertIn("User=nobody", units["service"])
+        self.assertIn("RestrictAddressFamilies=AF_UNIX", units["service"])
+
     def test_display_mapping_only_accepts_unique_canonical_x11_numbers(self):
         path = self.work / "source"
         path.touch()

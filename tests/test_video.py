@@ -119,7 +119,7 @@ class Video(test_window.Window):
     def test_compression_is_on_until_it_is_turned_off(self):
         self.settings["compression"] = {}
         self.restart()
-        self.assertTrue(all(row.compression.get() for row in self.window.rows.values()))
+        self.assertTrue(all(self.window.compressed(d) for d in self.window.rows))
         self.open()
 
     def test_comes_back_after_a_drop(self):
@@ -137,14 +137,14 @@ class Video(test_window.Window):
         kind, place = app.system.window_place(self.window.screens[102].proc.pid)
         place = moved(place, 83)
         app.system.set_window_place(self.window.screens[102].proc.pid, kind, place)
-        self.window.rows[102].switch.invoke()               # off
+        self.window.rows[102].video_menu.invoke(list(app.VIDEO_MODES).index("raw"))
         self.until(lambda: self.window._screen(102) and not self.window.screens[102].compressed
                    and app.system.window_place(self.window.screens[102].proc.pid))
         self.until(lambda: not self.window.screens[102].place)
         self.assertEqual(self.window.describe(102)[1].split(". ")[1], "Screen open.")
         self.assertEqual(corner(app.system.window_place(self.window.screens[102].proc.pid)[1]), corner(place))
         self.assertIsNotNone(first.poll())
-        self.window.rows[102].switch.invoke()               # and on again
+        self.window.rows[102].video_menu.invoke(list(app.VIDEO_MODES).index("legacy"))
         self.until(lambda: "fps" in self.title(), timeout=20)
         self.until(lambda: not self.window.screens[102].place)
         self.assertEqual(corner(app.system.window_place(self.window.screens[102].proc.pid)[1]), corner(place))
@@ -191,7 +191,7 @@ class Video(test_window.Window):
         self.assertIn("Open the display without compression?", text)
         answer_yes(self.window.screens[102].proc.pid)
         self.until(lambda: any(c.state == "ready" for c in self.vnc.clients))
-        self.assertFalse(self.window.screens[102].compressed or self.window.rows[102].compression.get())
+        self.assertFalse(self.window.screens[102].compressed or self.window.compressed(102))
         self.assertEqual(app.Settings(self.settings.path)["compression"]["102"], False)
 
     def box_text(self):

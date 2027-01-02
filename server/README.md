@@ -62,6 +62,70 @@ root, pulls the pinned Wolf image, installs configuration under
 `/etc/vtm-wolf` and starts the `vtm-wolf` Compose project. Run it from a
 trusted copy of this repository. It installs no keys in the repository.
 
+### Set up all four existing X11 desktops
+
+For VNC ports 6002–6005 backed by X11 `:2`–`:5`, run the following from the
+project root as the desktop owner on the Linux server. The first command only
+checks for local X11 sockets and matching MIT cookies. The second asks for the
+server's trusted LAN or VPN IPv4 address and runs the installer with sudo.
+
+```sh
+bash server/setup-desktop.sh --plan
+bash server/setup-desktop.sh
+```
+
+| Manager | VNC port | X11 capture and input | Wolf application |
+| --- | --- | --- | --- |
+| 102 | 6002 | `:2` | VTM 102 |
+| 103 | 6003 | `:3` | VTM 103 |
+| 104 | 6004 | `:4` | VTM 104 |
+| 105 | 6005 | `:5` | VTM 105 |
+
+Setup uses `$HOME/.Xauthority` by default. Pass `--authority /absolute/path`
+to select a different file. Setup grants access to the current account and
+any additional SSH logins you list with `--user`. Every listed account gets
+access to all four desktops. Include the complete list when rerunning setup.
+If only a subset should be shared, use the manual installer below.
+
+```sh
+bash server/setup-desktop.sh --bind 10.8.0.5 --user ben
+# Or specify every login explicitly, including the owner if needed.
+sudo bash server/install.sh --bind 10.8.0.5 --user anna --user ben --all-displays "$HOME/.Xauthority"
+```
+
+The installer verifies every mapping before activating the gateway. It leaves
+VNC and the desktops running. Select **Wolf only** to verify each row from a
+client. If the login has no access, check the authorized account list. For a
+missing profile check the mappings and rerun setup. Repeat after recreating an
+external desktop if its X11 cookie or dimensions have changed. The optional
+`xclip` package enables clipboard sync. FFmpeg is used for the VNC fallback.
+
+### Docker Snap on Ubuntu
+
+The installer detects `/snap/bin/docker` when it is the active Docker command.
+The [confined Docker Snap](https://github.com/canonical/docker-snap) needs its
+own paths. The installer places a root-only copy of the server configuration
+in `/var/snap/docker/common/vtm-wolf/cfg` and uses
+[systemd-socket-proxyd](https://manpages.ubuntu.com/manpages/noble/man8/systemd-socket-proxyd.8.html)
+to relay the selected UNIX sockets into the adjacent `x11` directory. Each
+`vtm-wolf-x11@<number>.socket` activates an unprivileged relay. The helper
+opens no additional network ports. Per-login private keys stay outside the
+container. The manual installer also accepts `--docker-snap` for this layout.
+
+To inspect or stop the gateway with Docker Snap, pass the Compose file on
+[standard input](https://docs.docker.com/reference/cli/docker/compose/).
+
+```sh
+sudo cat /etc/vtm-wolf/compose.yaml | sudo docker compose -f - ps
+sudo cat /etc/vtm-wolf/compose.yaml | sudo docker compose -f - logs --tail 80 wolf
+```
+
+To retire the relays after stopping Wolf, disable each selected socket and stop
+its service. For example, for X11 `:3` run
+`sudo systemctl disable --now vtm-wolf-x11@3.socket` and
+`sudo systemctl stop vtm-wolf-x11@3.service`. Treat the private Snap copy of
+the server configuration as sensitive when retiring the installation.
+
 ### Share running X11 desktops
 
 Specify each manager screen and the absolute path to its Xauthority file.

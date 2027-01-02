@@ -43,16 +43,6 @@ def make_dot(root: tk.Misc, background: str, color: str, size: int) -> tk.PhotoI
     return paint(root, size, size, background, (color, segment(*[size / 2] * 4, size / 2 - 1)))
 
 
-def make_switch(root: tk.Misc, background: str, color: str, on: bool) -> tk.PhotoImage:
-    """A pill with a contrasting knob, on the right when it is on."""
-    height = max(12, round(root.winfo_fpixels("1i") / 96 * 16))
-    width, gap, radius = height * 2 - height // 4, height // 7 + 1, height / 2
-    knob = width - radius if on else radius
-    return paint(root, width + height // 2, height, background,         # some room before the text
-                 (color, segment(radius, radius, width - radius, radius, radius)),
-                 ("#10151e" if on else "#afbed1", segment(knob, radius, knob, radius, radius - gap)))
-
-
 def icon_parts(colors: dict) -> tuple:
     """A screen with a green dot inside, 32 by 32: rectangles, from the first to the last to draw."""
     screen = ((colors["accent"], (2, 5, 30, 24)), (colors["bg"], (4, 7, 28, 22)),

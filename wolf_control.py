@@ -26,8 +26,12 @@ def bootstrap(options, key):
               f"src=sys.stdin.buffer.read({len(second)}); signal.alarm(0); exec(src)")
     # A missing profile is normal on pre-3.0 servers. Do not interrogate
     # other accounts or pair devices on behalf of an unprovisioned user.
-    cmd = (f"test -r /etc/vtm-wolf/users/$(id -un)/{options.disp}.json || "
-           "{ echo VTM:missing; exit 0; }; echo VTM:load; "
+    cmd = ('folder="/etc/vtm-wolf/users/$(id -un)"; '
+           'test -d /etc/vtm-wolf/users || { echo VTM:missing; exit 0; }; '
+           'test -x "$folder" || { echo VTM:denied; exit 0; }; '
+           f'test -f "$folder/{options.disp}.json" || {{ echo VTM:screen; exit 0; }}; '
+           f'test -r "$folder/{options.disp}.json" && test -r "$folder/Xauthority" || '
+           '{ echo VTM:denied; exit 0; }; echo VTM:load; '
            f"exec python3 -I -u -c {shlex.quote(loader)} {options.disp} {mode} "
            f"VTM-{key}-{options.user} {int(options.show_remote_cursor)}")
     return cmd, first + second
@@ -52,8 +56,19 @@ class WolfControl(PointerSession):
         try:
             # Wait for the remote host before writing the two modules. A
             # 2.x server can decline immediately without filling plink's pipe.
-            if remote.stdout.readline(128) != b"VTM:load\n":
-                raise OSError("Wolf is not configured for this display")
+            marker = remote.stdout.readline(128).strip()
+            if marker != b"VTM:load":
+                if self.stopped.is_set():
+                    raise OSError("Wolf setup check timed out over SSH")
+                if marker == b"VTM:denied":
+                    raise OSError("This SSH login has no access to the Wolf profile. "
+                                  "Ask the server administrator to check its permissions.")
+                if marker in (b"VTM:missing", b"VTM:screen"):
+                    reason = ("Wolf is not configured on the Linux server" if marker == b"VTM:missing"
+                              else f"No Wolf profile for display :{self.options.disp} on this server")
+                    raise OSError(reason + ". Run server/setup-desktop.sh on the host for X11 :2 to :5 "
+                                  "or use server/install.sh for a custom layout. Select Auto to allow VNC.")
+                raise OSError("Wolf could not verify the remote profile. Check the SSH connection and login.")
             remote.stdin.write(payload)
             remote.stdin.flush()
             line = remote.stdout.readline(65537)

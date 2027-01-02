@@ -39,6 +39,14 @@ class Routes(unittest.TestCase):
         settings["transport"] = "unknown"
         self.assertEqual(app.Settings(self.path)["transport"], "auto")
 
+    def test_old_switch_and_new_video_preferences(self):
+        win = app.TunnelManagerApp.__new__(app.TunnelManagerApp)
+        self.path.write_text(json.dumps(dict(transport="wolf", compression={"102": False},
+                                            screen_modes={"103": "udp", "104": [], "105": "bad"})))
+        win.settings = app.Settings(self.path)
+        self.assertEqual([win.video_mode(d) for d in app.DISPLAYS], ["raw", "udp", "wolf", "wolf"])
+        self.assertEqual(win.settings["screen_modes"], {"103": "udp"})
+
     def test_config(self):
         data = dict(host="office.example", ssh_port=22, users=["tester"], password="example")
         self.assertEqual(app.Server.checked(data).media_host, "")
@@ -212,13 +220,17 @@ class Routes(unittest.TestCase):
     def test_old_host_never_receives_wolf_code(self):
         import io
 
-        remote = mock.Mock()
-        remote.messages.return_value = []
-        remote.stdout = io.BytesIO(b"VTM:missing\n")
-        remote.stdin = io.BytesIO()
-        opt = video_window.VideoOptions(102, 6002, "", user="tester", backend="wolf")
-        ctrl = wolf_control.WolfControl(opt, lambda *args: remote, lambda *args: None)
-        with self.assertRaisesRegex(OSError, "not configured"):
-            ctrl.connect()
-        self.assertEqual(remote.stdin.getvalue(), b"")
-        remote.close.assert_called_once()
+        for reply, reason in ((b"VTM:missing\n", "not configured"), (b"VTM:denied\n", "no access"),
+                              (b"VTM:screen\n", "display :103"), (b"", "SSH connection"),
+                              (b"unexpected\n", "SSH connection")):
+            with self.subTest(reply=reply):
+                remote = mock.Mock()
+                remote.messages.return_value = []
+                remote.stdout = io.BytesIO(reply)
+                remote.stdin = io.BytesIO()
+                opt = video_window.VideoOptions(103, 6003, "", user="tester", backend="wolf")
+                ctrl = wolf_control.WolfControl(opt, lambda *args: remote, lambda *args: None)
+                with self.assertRaisesRegex(OSError, reason):
+                    ctrl.connect()
+                self.assertEqual(remote.stdin.getvalue(), b"")
+                remote.close.assert_called_once()

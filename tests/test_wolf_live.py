@@ -43,6 +43,14 @@ class LocalRemote:
 @unittest.skipUnless(os.environ.get("VTM_TEST_WOLF") == "1", "requires a disposable Wolf instance")
 class Desktop(unittest.TestCase):
     def test_receive_and_control_real_desktop(self):
+        # Exercise the actual manager IDs against the short X11 numbers, even
+        # when both authority files and the SSH user are shared.
+        mapped = os.environ.get("VTM_TEST_MAPPED") == "1"
+        for number in range(102, 106) if mapped else (102,):
+            with self.subTest(screen=number):
+                self.exercise(number, number - 100 if mapped else number)
+
+    def exercise(self, number, actual):
         import pwd
         import tkinter as tk
         import wolf_stream as wolf
@@ -50,12 +58,13 @@ class Desktop(unittest.TestCase):
         import presence
 
         user = pwd.getpwuid(os.getuid()).pw_name
-        os.environ.update(DISPLAY=":102", XAUTHORITY=f"/etc/vtm-wolf/users/{user}/Xauthority")
-        root = tk.Tk()
+        os.environ.update(DISPLAY=f":{actual}", XAUTHORITY=f"/etc/vtm-wolf/users/{user}/Xauthority")
+        root = tk.Tk(screenName=f":{actual}")
         self.addCleanup(root.destroy)
         root.overrideredirect(True)
         root.geometry("480x360+0+0")
-        root.config(bg="red")
+        channel = (number - 102) % 3
+        root.config(bg=("#ff0000", "#00ff00", "#0000ff")[channel])
         hits = []
         root.bind("<ButtonRelease-1>", lambda e: hits.append((e.x, e.y)))
         typed = []
@@ -64,7 +73,7 @@ class Desktop(unittest.TestCase):
         root.focus_force()
         for independent in (False, True):
             with self.subTest(independent=independent):
-                opt = VideoOptions(102, 6002, "", user=user, independent_pointers=independent)
+                opt = VideoOptions(number, number + 5900, "", user=user, independent_pointers=independent)
                 events = queue.Queue()
                 ctrl, stream, frame = wolf.open_wolf(opt, "127.0.0.1", LocalRemote,
                                                       lambda *msg: events.put(msg))
@@ -74,8 +83,8 @@ class Desktop(unittest.TestCase):
                     self.assertGreaterEqual(frame.height, 360)
                     plane = frame.reformat(format="rgb24").planes[0]
                     pixel = bytes(memoryview(plane)[120 * plane.line_size + 300:120 * plane.line_size + 303])
-                    self.assertGreater(pixel[0], 175, pixel)
-                    self.assertLess(max(pixel[1:]), 70, pixel)
+                    self.assertGreater(pixel[channel], 175, pixel)
+                    self.assertLess(max(pixel[:channel] + pixel[channel+1:]), 70, pixel)
                     before = len(hits)
                     ctrl.send(100, 120, 1)
                     ctrl.send(100, 120, 0)
@@ -93,8 +102,8 @@ class Desktop(unittest.TestCase):
                         root.update()
                         time.sleep(.005)
                     self.assertEqual(typed[old:], ["a"])
-                    out = subprocess.check_output(["sh", "-c", presence.script({102: 6002})], text=True)
-                    self.assertIn(user, presence.parse(out, [102])[102])
+                    out = subprocess.check_output(["sh", "-c", presence.script({number: number + 5900})], text=True)
+                    self.assertIn(user, presence.parse(out, [number])[number])
                     ctrl.clipboard("VTM test ✓")
                     end = time.monotonic() + 3
                     while time.monotonic() < end:
@@ -106,7 +115,7 @@ class Desktop(unittest.TestCase):
                     self.assertEqual(read.stdout.decode(), "VTM test ✓")
                     for _ in range(10):
                         self.assertEqual(stream.read_frame().width, ctrl.width)
-                    print("Verified Wolf HEVC, X11 input, clipboard and presence", frame.width, frame.height,
+                    print(f"Verified Wolf {number} → :{actual} HEVC, input, clipboard and presence", frame.width, frame.height,
                           "independent" if independent else "shared")
                 finally:
                     stream.close()

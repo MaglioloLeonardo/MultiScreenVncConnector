@@ -1,6 +1,7 @@
 # VNC Tunnel Manager
 
-**3.0** streams the existing Linux X11 desktops `:102`–`:105` to Windows and Linux.
+**3.0.1** streams Linux X11 desktops to Windows and Linux. Manager displays
+`102`–`105` can show X11 `:2`–`:5` or a custom set of desktops.
 Multiple viewers can work on the same applications with shared or independent input.
 
 Download the [Windows x64 client](https://github.com/MaglioloLeonardo/MultiScreenVncConnector/releases/latest/download/VNC.Tunnel.Manager.exe)
@@ -13,11 +14,11 @@ Keep the connection file private and separate from the download.
    a separate SSH login and set up only the screens everyone in the group can access.
 2. On the client, load `connection.json` or keep your saved 2.x settings. Use a trusted LAN
    or encrypted VPN for Wolf. Verify the SSH host key on first connection.
-3. Leave **Auto** selected with **H.265** enabled. Click **Open screen**.
+3. Select **Auto** in the row’s **Video mode** menu. Click **Open screen**.
    The row shows the active video route and the names of connected users.
 
 Existing hosts can use the [VNC fallback with encrypted UDP video](server/UDP.md).
-If you have only an SSH or RustDesk TCP tunnel, choose **Legacy SSH**.
+If you have only an SSH or RustDesk TCP tunnel, choose **VNC · SSH**.
 The server setup runs separately from client updates. The manager never installs
 services, opens firewall ports or replaces a desktop on the server by itself.
 
@@ -154,17 +155,23 @@ the right one and remembers it. On Windows it is encrypted: only your account on
 
 ## Opening a display
 
-**Open screen** opens the SSH tunnel and the built-in viewer. Each display remembers
-its **H.265** switch. The **Video transport** selector affects compressed screens.
-Changing the route or line speed reopens those windows in place.
+**Open screen** opens the SSH tunnel and the viewer. Choose a **Video mode** for
+one row or use **Set all displays** to apply a single choice to every row. The line
+below each menu shows the planned connection before opening and the actual route
+once connected. **Auto** can show **VNC · UDP** when Wolf is unavailable.
+
+Each display remembers its choice. Upgrading keeps the previous transport for
+displays that used H.265 and selects **Classic VNC** wherever H.265 was off.
+Selecting **Wolf only** always enables H.265 for that row. A mode change reopens
+only the affected screens in place. **Line speed** applies to all displays.
 
 | Setting | Video | Keyboard, mouse and clipboard |
 | --- | --- | --- |
 | Auto (default) | Wolf first, then VNC with UDP if Wolf fails | Follows the active route |
 | Wolf only | GameStream via Moonlight, HEVC, 60 fps requested | Ordered SSH input and X11 clipboard, no RFB connection |
-| VNC with UDP | FFmpeg HEVC at 30 fps over authenticated, encrypted UDP | RFB through SSH, with independent input over SSH |
-| Legacy SSH | FFmpeg HEVC at 30 fps through SSH | Same controls as VNC with UDP |
-| H.265 off | Standard RFB images through SSH | RFB through SSH, with optional independent input |
+| VNC · UDP | FFmpeg HEVC at 30 fps over authenticated, encrypted UDP | RFB through SSH, with independent input over SSH |
+| VNC · SSH | FFmpeg HEVC at 30 fps through SSH | Same controls as VNC with UDP |
+| Classic VNC | Standard RFB images through SSH | RFB through SSH, with optional independent input |
 
 Wolf captures the desktop at its configured size. GameStream handles video packet loss
 and keyframe requests. The manager uses the same local viewer on both platforms to
@@ -311,7 +318,7 @@ command line.
 ## What it writes on the PC
 
 - `%APPDATA%\VncTunnelManager\settings.json`: the server's data, with the passwords encrypted, and everything
-  you choose, saved at once: user name, compression of each display, speed, checkboxes, names, place and size
+  you choose, saved at once: user name, video mode of each display, speed, checkboxes, names, place and size
   of the window, whether the log is shown, and the server's fingerprint. The exe cannot write inside itself, so
   this file is its memory: a new version of the exe finds it there. Delete it to start afresh: the program
   will ask for the file with the server's data again.
@@ -368,7 +375,7 @@ Build on Ubuntu 22.04 for compatibility with newer systems.
 ```sh
 sudo apt install python3-venv python3-tk libpython3.10 binutils build-essential cmake git libssl-dev libexpat1-dev
 sh linux/build.sh
-./vnc-tunnel-manager --check-install 3.0.0
+./vnc-tunnel-manager --check-install 3.0.1
 ```
 
 The build uses `linux/tools`. To rebuild plink from PuTTY source see `linux/build_plink.sh`.

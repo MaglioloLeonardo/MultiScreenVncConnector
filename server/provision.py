@@ -29,6 +29,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = Path("/etc/vtm-wolf")
 UNITS = Path("/etc/systemd/system")
 X11 = Path("/tmp/.X11-unix")
+SNAP = Path("/var/snap/docker/common/vtm-wolf")
 PORT = 47984
 COOKIE_TYPE = b"MIT-MAGIC-COOKIE-1"
 
@@ -51,10 +52,14 @@ def dimensions(width, height):
 def options(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true", help="check the installed gateway")
+    parser.add_argument("--plan", action="store_true", help="verify X11 sockets and cookie records without installing")
+    parser.add_argument("--all-displays", metavar="XAUTHORITY",
+                        help="map all manager screens 102–105 to existing X11 displays :2–:5")
     parser.add_argument("--bind", type=local_address, help="local LAN/VPN address, default 127.0.0.1")
     parser.add_argument("--user", action="append", default=[], help="SSH login authorized for ALL listed displays")
     parser.add_argument("--display", action="append", default=[], metavar="102[@2]=/path/to/Xauthority")
     parser.add_argument("--xvfb", action="append", default=[], metavar="102=1920x1080")
+    parser.add_argument("--docker-snap", action="store_true", help="use Docker Snap's shared directory and X11 relays")
     parser.add_argument("--gpu", choices=["vaapi", "nvidia"], help="expose the first DRM render node to Wolf")
     parser.add_argument("--rotate", action="store_true", help="replace all Wolf TLS identities")
     args = parser.parse_args(argv)
@@ -63,8 +68,14 @@ def options(argv=None):
             parser.error("--check takes no other options")
         return args
     args.bind = args.bind or "127.0.0.1"
+    if args.all_displays is not None:
+        if args.display or args.xvfb:
+            parser.error("--all-displays cannot be combined with --display or --xvfb")
+        args.display = [f"{100+n}@{n}={args.all_displays}" for n in range(2, 6)]
+    if args.plan and args.xvfb:
+        parser.error("--plan is for running displays only")
     if not args.user or not (args.display or args.xvfb):
-        parser.error("specify --user and at least one --display or --xvfb")
+        parser.error("specify --user and --all-displays, --display or --xvfb")
     args.logins = {}
     for login in args.user:
         if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9._-]{0,63}", login):
@@ -235,8 +246,11 @@ def configuration(host_id, clients, displays):
     return "\n".join(lines) + "\n\n" + (HERE / "stream.toml").read_text()
 
 
-def compose(address, gpu):
+def compose(address, gpu, snap=False):
     template = (HERE / "compose.yaml").read_text().replace("127.0.0.1:", address + ":")
+    if snap:
+        template = template.replace("/etc/vtm-wolf/cfg:", f"{SNAP}/cfg:")
+        template = template.replace("/tmp/.X11-unix:", f"{SNAP}/x11:", 1)
     if gpu:
         template += "    devices:\n      - /dev/dri/renderD128:/dev/dri/renderD128\n"
     if gpu == "nvidia":
@@ -280,15 +294,90 @@ def build(stage, args, cookies, sizes, previous):
                            cert=cert, key=key, server_cert=server_cert)
             write(folder / filename, json.dumps(profile) + "\n", uid)
     write(cfg / "config.toml", configuration(host_id, clients, args.x11))
-    write(stage / "compose.yaml", compose(args.bind, args.gpu))
+    write(stage / "compose.yaml", compose(args.bind, args.gpu, args.docker_snap))
     state = dict(id=host_id, bind=args.bind, logins=args.logins, sizes=sizes, x11=args.x11)
+    if args.docker_snap:
+        state["snap"] = True
     write(stage / "state.json", json.dumps(state))
     return state
 
 
+def snap_directory():
+    """Only make files needed by Wolf visible to Docker Snap."""
+    if not SNAP.parent.is_dir():
+        raise ValueError(f"{SNAP.parent} is missing. Check the Docker Snap installation.")
+    for path in (SNAP, SNAP / "x11"):
+        path.mkdir(mode=0o700, exist_ok=True)
+        if path.is_symlink() or path.stat().st_uid or path.stat().st_mode & 0o077:
+            raise ValueError(f"{path} must be a private root directory")
+
+
+def relay_units():
+    # Docker Snap uses a private /tmp. Relay just the selected UNIX sockets.
+    # X11 authentication is still enforced by the original server.
+    proxy = Path("/lib/systemd/systemd-socket-proxyd")
+    if not proxy.is_file():
+        raise ValueError("Docker Snap needs systemd-socket-proxyd")
+    return {"socket": f"""[Unit]
+Description=VTM Wolf X11 socket :%i
+[Socket]
+ListenStream={SNAP}/x11/X%i
+SocketMode=0600
+RemoveOnStop=yes
+[Install]
+WantedBy=sockets.target
+""", "service": f"""[Unit]
+Description=VTM Wolf X11 relay :%i
+[Service]
+User=nobody
+ExecStart={proxy} /tmp/.X11-unix/X%i
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+RestrictAddressFamilies=AF_UNIX
+"""}
+
+
+def snap_config(state):
+    snap_directory()
+    for extension, content in relay_units().items():
+        unit = UNITS / ("vtm-wolf-x11@." + extension)
+        if unit.exists():
+            if unit.is_symlink() or unit.read_text() != content:
+                raise ValueError(f"Existing {unit} differs")
+        else:
+            write(unit, content)
+            unit.chmod(0o644)
+    subprocess.run(["systemctl", "daemon-reload"], check=True)
+    desired = set(displays(state).values())
+    for actual in sorted(desired):
+        subprocess.run(["systemctl", "enable", "--now", f"vtm-wolf-x11@{actual}.socket"], check=True)
+    for path in (SNAP / "x11").glob("X*"):
+        number = path.name[1:]
+        if re.fullmatch("[0-9]+", number) and number not in desired and path.is_socket():
+            subprocess.run(["systemctl", "disable", "--now", f"vtm-wolf-x11@{number}.socket"], check=True)
+            subprocess.run(["systemctl", "stop", f"vtm-wolf-x11@{number}.service"], check=True)
+    # Copy only the server-side data. Never expose the per-login keys.
+    cfg = SNAP / "cfg"
+    cfg.mkdir(mode=0o700, exist_ok=True)
+    if cfg.is_symlink() or cfg.stat().st_uid or cfg.stat().st_mode & 0o077:
+        raise ValueError(f"{cfg} must be a private root directory")
+    with tempfile.TemporaryDirectory(dir=SNAP) as temp:
+        for name in ("config.toml", "Xauthority", "cert.pem", "key.pem"):
+            path = Path(temp) / name
+            write(path, (ROOT / "cfg" / name).read_bytes())
+            path.replace(cfg / name)
+
+
 def docker(root, *args, **kwargs):
-    return subprocess.run(["docker", "compose", "-f", root / "compose.yaml", *args],
-                          check=True, **kwargs)
+    path = root / "compose.yaml"
+    data = path.read_bytes()
+    if str(SNAP).encode() in data:
+        # The confined Compose process cannot open /etc/vtm-wolf.
+        snap_directory()
+        path = "-"
+        kwargs.update(input=data, cwd=SNAP)
+    return subprocess.run(["docker", "compose", "-f", path, *args], check=True, **kwargs)
 
 
 def request(address, profile, endpoint, expect_denied=False):
@@ -372,10 +461,35 @@ def check(state):
         print(f"Captured and encoded X11 :{actual} for VTM {number} from inside Wolf")
 
 
+def plan(args):
+    """Check all four mappings without connecting to a display or copying a credential."""
+    missing = []
+    for number, path in args.screens.items():
+        actual = args.x11[number]
+        try:
+            if not (X11 / ("X" + actual)).is_socket():
+                raise ValueError(f"No X11 socket for :{actual}")
+            read_cookie(actual, path)
+        except (ValueError, subprocess.SubprocessError) as exc:
+            missing.append(f"VTM {number} → :{actual}: {exc}")
+        else:
+            print(f"VTM {number} (port {5900 + int(number)}) → X11 :{actual}   socket and cookie present")
+    if missing:
+        raise ValueError("\n".join(missing))
+    print("Plan only. Installation also tests access, video, input extensions and each login.")
+
+
 def install(args, previous):
-    for tool in ("xauth", "xdpyinfo", "setfacl", "docker", "ffmpeg", "xclip"):
+    for tool in ("xauth", "xdpyinfo", "setfacl", "docker"):
         if not shutil.which(tool):
             raise RuntimeError(f"Install {tool} first. See server/README.md")
+    if not shutil.which("xclip"):
+        print("Clipboard sync needs xclip. Video and input remain available.")
+    if not shutil.which("ffmpeg"):
+        print("The VNC video fallback needs FFmpeg.")
+    if args.docker_snap:
+        snap_directory()
+        relay_units()
     if args.xvfb and not shutil.which("Xvfb"):
         raise RuntimeError("Install xvfb first")
     if args.gpu and not Path("/dev/dri/renderD128").is_char_device():
@@ -399,6 +513,8 @@ def install(args, previous):
 
 
 def start(state):
+    if state.get("snap"):
+        snap_config(state)
     try:
         docker(ROOT, "up", "-d", "--force-recreate")
         # Docker's TCP proxy may accept connections before Wolf is listening.
@@ -453,6 +569,9 @@ def activate(stage, state, previous, rotate):
 
 def main():
     args = options()
+    if args.plan:
+        plan(args)
+        return
     if os.geteuid() != 0:
         raise SystemExit("Run this installer as root on the intended Linux server")
     os.umask(0o077)
@@ -469,6 +588,7 @@ def main():
                 raise ValueError("VTM Wolf has not been installed")
             check(previous)
         else:
+            args.docker_snap = args.docker_snap or shutil.which("docker") == "/snap/bin/docker"
             install(args, previous)
 
 

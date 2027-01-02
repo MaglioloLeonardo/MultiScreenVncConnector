@@ -280,7 +280,7 @@ class SavedSettings(unittest.TestCase):
                    "auto_reconnect": True, "show_remote_cursor": True, "independent_pointers": True,
                    "skip_version": "1.1.0",
                    "controls": dict(shortcut="F11", opacity=40, enabled=False, size=125, auto_hide=False),
-                   "names": {"103": "Office"}, "compression": {"102": False},
+                   "names": {"103": "Office"}, "compression": {"102": False}, "screen_modes": {"103": "wolf"},
                    "user": "anna", "users": ["anna"], "passwords": {"anna": app.system.encrypt("anna", "hers")},
                    "window": {"place": "+10+20", "log": True}, "host_keys": {"a:1": "SHA256:x"},
                    "server": {"host": "a", "users": ["b"]}, "plink_path": r"C:\p.exe", "viewer_path": r"C:\v.exe"}

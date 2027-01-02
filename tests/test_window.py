@@ -312,7 +312,7 @@ class Window(unittest.TestCase):
         root, window = self.root, self.window
         root.update()
         window.speed_buttons["fast"].invoke()
-        window.rows[103].switch.invoke()
+        window.rows[103].video_menu.invoke(list(app.VIDEO_MODES).index("auto"))
         window.fit_var.set(False)
         window._save("fit", False)
         window.log_button.invoke()
@@ -324,7 +324,7 @@ class Window(unittest.TestCase):
         self.assertEqual(self.root.geometry(), place)
         self.assertEqual((self.window.speed_var.get(), self.window.fit_var.get(), self.window.log_open),
                          ("fast", False, True))
-        self.assertEqual([row.compression.get() for row in self.window.rows.values()],
+        self.assertEqual([self.window.compressed(d) for d in self.window.rows],
                          [self.window.rows[103] is row for row in self.window.rows.values()])
         self.window.log_button.invoke()
         self.root.update()
