@@ -110,7 +110,7 @@ class Routes(unittest.TestCase):
         for mode, rd, expected, prompt in (
                 ("auto", False, ["wolf", "udp", "legacy"], False),
                 ("auto", True, ["wolf", "legacy"], False),
-                ("udp", True, ["udp", "legacy"], False),
+                ("udp", True, ["legacy"], False),
                 ("udp", False, ["udp", "legacy"], False),
                 ("wolf", True, ["wolf", "legacy"], True)):
             with self.subTest(mode=mode, rd=rd):

@@ -16,9 +16,45 @@ Keep unrelated trust groups on separate hosts. Use a distinct SSH login per
 person. A login can open multiple displays concurrently and has one Wolf
 session per display.
 
+## Use Tailscale with RustDesk backup
+
+Install [Tailscale](https://tailscale.com/download/linux) on the display host.
+Sign in with `sudo tailscale up` if needed. Confirm that `tailscale ip -4`
+reports a private VPN address and that the Linux `tailscale0` interface is up.
+Keep the existing OpenSSH service. The manager uses the same SSH host key and
+user logins across both paths. It does not require the separate Tailscale SSH feature.
+
+Use the [latest server ZIP](https://github.com/MaglioloLeonardo/MultiScreenVncConnector/releases/latest),
+including its Linux x64 receiver. Prepare the host as described below, then run
+these commands from the extracted directory as the desktop owner. Replace `ben`
+with the second trusted SSH login or omit `--user ben` for the owner alone.
+
+```sh
+bash server/setup-desktop.sh --tailscale --autostart --user ben
+sudo systemctl is-enabled vtm-wolf-desktops.service vtm-wolf-tailnet.timer
+sudo bash server/install.sh --check
+```
+
+The installer discovers the local Tailscale IPv4 address. It publishes Wolf only
+there and on loopback. Tailscale clients use native GameStream video and the
+RustDesk backup runs Moonlight locally via SSH. Keep RustDesk running with TCP
+tunneling enabled if you want the backup. If Tailscale starts late, the SSH relay
+can still start. The timer checks for a new VPN address approximately every
+45 seconds. A new address triggers a gateway restart after all desktops are ready.
+An unchanged address leaves active sessions alone.
+
+Give each client access to the host through your tailnet or
+[share the machine](https://tailscale.com/docs/features/sharing) with another Tailscale user.
+Limit access to the TCP and UDP ports below for trusted devices. For encrypted
+[VNC video](UDP.md) also permit UDP 49020–49059 within the VPN. No public router
+port forwarding is needed. The program does not change Tailscale access rules.
+Select the server once in **Tailscale…** on the Windows or Linux client. Leave
+**RustDesk backup** and **Auto** selected. **Check path** reports the current
+VPN path. Use the actual video route shown below each display to check UDP playback.
+
 ## Use Wolf through RustDesk
 
-For a RustDesk connection, download the **vtm-wolf-server** ZIP from the
+For a loopback-only gateway without native Tailscale video, download the **vtm-wolf-server** ZIP from the
 [release](https://github.com/MaglioloLeonardo/MultiScreenVncConnector/releases/latest)
 and extract it on the Linux x86-64 server. It includes the Linux receiver.
 Use the host dependencies below. Run the following in the extracted directory
@@ -34,7 +70,7 @@ sudo bash server/install.sh --check
 This configures all four existing desktops, waits for them at boot and binds
 the Wolf ports only to `127.0.0.1`. No LAN address, VPN or public UDP port
 is needed. Keep RustDesk running on the server with TCP tunneling enabled.
-On the client, load the connection with the RustDesk ID, select **Use RustDesk**
+On the client, load the connection with the RustDesk ID, enable **RustDesk backup**
 and open a screen in **Auto** or **Wolf only**. A working relay shows
 **Wolf · RustDesk**. The existing VNC services stay in place.
 
@@ -64,8 +100,8 @@ sudo docker compose version
 
 **For direct Wolf use a trusted LAN or encrypted VPN.** The manager needs a private IPv4 route
 to the published Wolf ports. Set the optional `media_host` in `connection.json`
-if SSH uses a different address or a relay. The installer binds
-to loopback by default for local testing. For remote use, specify a local
+if SSH uses a different address in manual direct mode. The low-level
+`server/install.sh` binds to loopback by default for local testing. For a manual direct binding, specify a local
 private interface address with `--bind`. Accepted ranges are the RFC 1918
 private networks, CGNAT (`100.64.0.0/10`) and loopback (`127.0.0.0/8`).
 Restrict access to trusted clients
@@ -97,7 +133,7 @@ trusted copy of this repository. It installs no keys in the repository.
 For VNC ports 6002–6005 backed by X11 `:2`–`:5`, run the following from the
 project root as the desktop owner on the Linux server. The first command only
 checks for local X11 sockets and matching MIT cookies. The second runs the
-installer with sudo and defaults to the loopback RustDesk relay. Use the complete
+installer with sudo and defaults to Tailscale with a RustDesk backup. Use the complete
 server release with its Linux receiver. Pass `--direct` for the interactive
 IPv4 prompt or `--bind ADDRESS` to choose a trusted LAN or VPN address.
 
@@ -138,11 +174,11 @@ Run setup as the desktop owner while the desktops are running. The following
 example also grants the SSH login `ben` full access to the four desktops.
 Add other trusted logins with additional `--user` options. Use the same
 static LAN or VPN address that clients use for `media_host` in direct mode.
-The default is the loopback RustDesk relay. To publish directly, supply `--bind ADDRESS`.
+Tailscale is the default. Use `--rustdesk` for loopback only or `--bind ADDRESS` for a static direct binding.
 
 ```sh
 bash server/setup-desktop.sh --plan --user ben --autostart
-bash server/setup-desktop.sh --user ben --rustdesk --autostart
+bash server/setup-desktop.sh --user ben --tailscale --autostart
 sudo systemctl is-enabled vtm-wolf-desktops.service
 sudo bash server/install.sh --check
 ```
@@ -168,6 +204,7 @@ If the VNC desktops are recreated during a session, wait for them to reopen,
 then use `sudo systemctl restart vtm-wolf-desktops.service` to refresh access.
 This interrupts existing Wolf streams. Use
 `sudo systemctl disable vtm-wolf-desktops.service` to disable future starts.
+For Tailscale also run `sudo systemctl disable --now vtm-wolf-tailnet.timer`.
 Run setup again with `--autostart` after installing a newer server package to
 refresh the root-owned copy. Client updates leave server services alone.
 

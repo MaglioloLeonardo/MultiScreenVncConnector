@@ -43,6 +43,26 @@ def local_address(value):
     return str(ip)
 
 
+TAILNET = ipaddress.IPv4Network("100.64.0.0/10")
+
+
+def tail_address():
+    """Only trust an IPv4 address assigned to the local Tailscale interface."""
+    try:
+        result = subprocess.run(["ip", "-o", "-4", "addr", "show", "dev", "tailscale0", "up"],
+                                capture_output=True, text=True, timeout=3, check=True)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    found = set()
+    for line in result.stdout.splitlines():
+        match = re.match(r"^\d+:\s+tailscale0\s+inet\s+([0-9.]+)/", line)
+        if match:
+            addr = ipaddress.IPv4Address(match[1])
+            if addr in TAILNET:
+                found.add(str(addr))
+    return found.pop() if len(found) == 1 else ""
+
+
 def dimensions(width, height):
     size = int(width), int(height)
     if any(v < 64 or v > 8192 or v % 2 for v in size):
@@ -53,6 +73,9 @@ def dimensions(width, height):
 def options(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--resume", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--refresh-tailnet", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--tailscale", action="store_true",
+                        help="native video on tailscale0 plus a private SSH relay for RustDesk")
     parser.add_argument("--rustdesk", action="store_true",
                         help="keep Wolf on loopback and send the encoded frames over the RustDesk SSH tunnel")
     parser.add_argument("--autostart", action="store_true",
@@ -69,13 +92,17 @@ def options(argv=None):
     parser.add_argument("--gpu", choices=["vaapi", "nvidia"], help="expose the first DRM render node to Wolf")
     parser.add_argument("--rotate", action="store_true", help="replace all Wolf TLS identities")
     args = parser.parse_args(argv)
-    if args.check or args.resume:
+    if args.check or args.resume or args.refresh_tailnet:
         if sum(bool(value) for value in vars(args).values()) != 1:
-            parser.error("--check and --resume take no other options")
+            parser.error("Use maintenance actions without additional options")
         return args
     if args.autostart and not args.all_displays:
         parser.error("--autostart requires --all-displays and the desktop owner as the first --user")
     args.bind = args.bind or "127.0.0.1"
+    if args.tailscale:
+        if args.rustdesk or args.bind != "127.0.0.1":
+            parser.error("--tailscale selects its own address and already includes the RustDesk relay")
+        args.rustdesk = True
     if args.rustdesk and args.bind != "127.0.0.1":
         parser.error("--rustdesk requires a loopback-only Wolf server. Omit --bind.")
     if args.all_displays is not None:
@@ -261,8 +288,15 @@ def configuration(host_id, clients, displays):
     return "\n".join(lines) + "\n\n" + (HERE / "stream.toml").read_text()
 
 
-def compose(address, gpu, snap=False, autostart=False):
+def compose(address, gpu, snap=False, autostart=False, tail_ip=""):
     template = (HERE / "compose.yaml").read_text().replace("127.0.0.1:", address + ":")
+    if tail_ip:
+        if address != "127.0.0.1" or ipaddress.IPv4Address(tail_ip) not in TAILNET:
+            raise ValueError("Invalid Tailscale binding")
+        ports = [line for line in template.splitlines() if line.startswith('      - "127.0.0.1:')]
+        if len(ports) != 5:
+            raise ValueError("Unexpected Wolf Compose port configuration")
+        template += "".join(line.replace("127.0.0.1:", tail_ip + ":") + "\n" for line in ports)
     if autostart:
         # Docker must not revive the old X11 credentials before the readiness check.
         template = template.replace("restart: unless-stopped", "restart: on-failure")
@@ -288,6 +322,9 @@ def compose(address, gpu, snap=False, autostart=False):
 
 
 def build(stage, args, cookies, sizes, previous):
+    tail_ip = tail_address() if args.tailscale else ""
+    if args.tailscale and not tail_ip:
+        print("Tailscale is offline. Starting the SSH backup only. Sign in with sudo tailscale up.")
     cfg = stage / "cfg"
     cfg.mkdir(mode=0o700)
     users = stage / "users"
@@ -322,12 +359,16 @@ def build(stage, args, cookies, sizes, previous):
                            cert=cert, key=key, server_cert=server_cert)
             if args.rustdesk:
                 profile["ssh_video"] = True
+            if tail_ip:
+                profile["tailscale_ip"] = tail_ip
             write(folder / filename, json.dumps(profile) + "\n", uid)
     write(cfg / "config.toml", configuration(host_id, clients, args.x11))
-    write(stage / "compose.yaml", compose(args.bind, args.gpu, args.docker_snap, args.autostart))
+    write(stage / "compose.yaml", compose(args.bind, args.gpu, args.docker_snap, args.autostart, tail_ip))
     state = dict(id=host_id, bind=args.bind, logins=args.logins, sizes=sizes, x11=args.x11)
     if args.rustdesk:
         state["ssh_video"] = True
+    if args.tailscale:
+        state.update(tailscale=True, tailscale_ip=tail_ip)
     if args.autostart:
         state["boot"] = dict(authority=args.all_displays, gpu=args.gpu, owner=args.user[0])
     if args.docker_snap:
@@ -472,6 +513,11 @@ def displays(state):
 
 def check(state):
     address = state["bind"]
+    tail_ip = state.get("tailscale_ip", "")
+    if state.get("tailscale"):
+        if tail_ip and tail_ip != tail_address():
+            raise ValueError("Wolf needs to refresh its Tailscale address")
+        print(f"Wolf on Tailscale {tail_ip} with SSH backup" if tail_ip else "Tailscale offline, SSH backup only")
     expected = {"VTM " + number for number in state["sizes"]}
     for login, uid in state["logins"].items():
         account = pwd.getpwnam(login)
@@ -493,6 +539,10 @@ def check(state):
                 raise ValueError(f"Wrong Wolf profile for {login} :{number}")
             if profile.get("ssh_video", False) != state.get("ssh_video", False):
                 raise ValueError(f"Wrong Wolf relay setting for {login} :{number}")
+            if profile.get("tailscale_ip", "") != tail_ip:
+                raise ValueError(f"Wrong Tailscale profile for {login} :{number}")
+            if tail_ip:
+                request(tail_ip, profile, "applist")
             listing = request(address, profile, "applist")
             if {e.text for e in listing.findall("./App/AppTitle")} != expected:
                 raise RuntimeError("Unexpected Wolf apps")
@@ -545,12 +595,13 @@ def plan(args):
 BOOT_UNIT = "vtm-wolf-desktops.service"
 
 
-def boot_unit(snap):
+def boot_unit(snap, tailscale=False):
     engine = "snap.docker.dockerd.service" if snap else "docker.service"
+    vpn = " tailscaled.service" if tailscale else ""
     return f"""[Unit]
 Description=Wolf for the four VTM desktops
-Wants=network-online.target {engine}
-After=network-online.target {engine} vnc-multidisplay.service
+Wants=network-online.target {engine}{vpn}
+After=network-online.target {engine}{vpn} vnc-multidisplay.service
 After=vnc@2.service vnc@3.service vnc@4.service vnc@5.service
 PartOf={engine}
 StartLimitIntervalSec=0
@@ -570,7 +621,37 @@ WantedBy=multi-user.target
 """
 
 
-def enable_boot(snap):
+TAIL_TIMER = "vtm-wolf-tailnet.timer"
+
+
+def tail_units():
+    # A late login must not block loopback video or require another setup.
+    return [
+        (UNITS, "vtm-wolf-tailnet.service", f"""[Unit]
+Description=Refresh the VTM Wolf Tailscale address
+After={BOOT_UNIT}
+
+[Service]
+Type=oneshot
+UMask=0077
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin
+ExecStart=/usr/bin/python3 -I -u {ROOT}/boot/provision.py --refresh-tailnet
+TimeoutStartSec=5min
+"""),
+        (UNITS, TAIL_TIMER, """[Unit]
+Description=Refresh the VTM Wolf Tailscale address
+
+[Timer]
+OnActiveSec=45s
+OnUnitInactiveSec=45s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target
+""")]
+
+
+def enable_boot(snap, tailscale=False):
     # The service never executes a program from a user-writable directory.
     boot = ROOT / "boot"
     boot.mkdir(mode=0o700, exist_ok=True)
@@ -578,10 +659,11 @@ def enable_boot(snap):
         raise ValueError(f"{boot} must be a private root directory")
     for root, name, data in [(boot, f, (HERE / f).read_bytes())
                             for f in ("provision.py", "stream.toml", "compose.yaml")] + [
-            (UNITS, BOOT_UNIT, boot_unit(snap))]:
+            (UNITS, BOOT_UNIT, boot_unit(snap, tailscale))] + (tail_units() if tailscale else []):
         target = root / name
-        if root == UNITS and target.exists() and not target.read_text().startswith(
-                "[Unit]\nDescription=Wolf for the four VTM desktops\n"):
+        header = "Wolf for the four VTM desktops" if name == BOOT_UNIT else "Refresh the VTM Wolf Tailscale address"
+        if root == UNITS and (target.is_symlink() or
+                              (target.exists() and not target.read_text().startswith(f"[Unit]\nDescription={header}\n"))):
             raise ValueError(f"Unrelated service already exists at {target}")
         with tempfile.TemporaryDirectory(dir=root) as temp:
             path = Path(temp) / name
@@ -591,6 +673,8 @@ def enable_boot(snap):
             path.replace(target)
     subprocess.run(["systemctl", "daemon-reload"], check=True)
     subprocess.run(["systemctl", "enable", BOOT_UNIT], check=True)
+    if tailscale:
+        subprocess.run(["systemctl", "enable", "--now", TAIL_TIMER], check=True)
     print(f"Enabled {BOOT_UNIT} for future boots. Wolf is already running.")
 
 
@@ -604,7 +688,9 @@ def boot_options(state):
         flags.extend(["--gpu", boot["gpu"]])
     if state.get("snap"):
         flags.append("--docker-snap")
-    if state.get("ssh_video"):
+    if state.get("tailscale"):
+        flags.append("--tailscale")
+    elif state.get("ssh_video"):
         flags.append("--rustdesk")
     args = options(flags)
     if args.logins != state["logins"] or args.x11 != displays(state):
@@ -744,6 +830,7 @@ def start(state):
 def activate(stage, state, previous, rotate):
     # Never reactivate removed accounts, screens, bindings or retired keys.
     restore = (previous and not rotate and previous["bind"] == state["bind"]
+               and (not previous.get("tailscale_ip") or previous["tailscale_ip"] == state.get("tailscale_ip"))
                and previous["logins"].items() <= state["logins"].items()
                and displays(previous).items() <= displays(state).items())
     running = restore and docker(ROOT, "ps", "-q", "--status", "running", "wolf",
@@ -788,7 +875,7 @@ def main():
     os.umask(0o077)
     if args.check and not (ROOT / "state.json").is_file():
         raise ValueError("VTM Wolf has not been installed. As the desktop owner, run "
-                         "bash server/setup-desktop.sh --rustdesk --autostart and include every --user LOGIN.")
+                         "bash server/setup-desktop.sh --tailscale --autostart and include every --user LOGIN.")
     ROOT.mkdir(mode=0o700, exist_ok=True)
     if ROOT.is_symlink() or ROOT.stat().st_uid != 0 or ROOT.stat().st_mode & 0o022:
         raise ValueError(f"{ROOT} must be a root-owned, protected directory")
@@ -797,7 +884,12 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         current = ROOT / "state.json"
         previous = json.loads(current.read_text()) if current.exists() else None
-        if args.resume:
+        if args.refresh_tailnet:
+            if previous and previous.get("boot") and previous.get("tailscale"):
+                address = tail_address()
+                if address and address != previous.get("tailscale_ip"):
+                    install(boot_options(previous), previous)
+        elif args.resume:
             if previous and previous.get("boot"):
                 install(boot_options(previous), previous)
         elif args.check:
@@ -808,9 +900,12 @@ def main():
             args.docker_snap = args.docker_snap or shutil.which("docker") == "/snap/bin/docker"
             install(args, previous)
             if args.autostart:
-                enable_boot(args.docker_snap)
+                enable_boot(args.docker_snap, args.tailscale)
             elif previous and previous.get("boot"):
                 subprocess.run(["systemctl", "disable", BOOT_UNIT], check=True)
+            if (previous and previous.get("boot") and previous.get("tailscale") and
+                    not (args.autostart and args.tailscale)):
+                subprocess.run(["systemctl", "disable", "--now", TAIL_TIMER], check=True)
 
 
 if __name__ == "__main__":

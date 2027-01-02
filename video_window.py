@@ -51,6 +51,7 @@ class VideoOptions:
     media_host: str = ""
     backend: str = "legacy"
     rustdesk: bool = False
+    tailscale: bool = False
 
 
 # ───────────────────────── Command run on the server ─────────────────────────
@@ -594,7 +595,7 @@ class VideoWindow:
             extra = f" - H.265 - {names.get(self.encoder, self.encoder)}{extra}"
             from client_runtime import route_label
             extra += " - " + route_label(self.options.backend, self.options.rustdesk,
-                                          getattr(self.stream, "relayed", False))
+                                          getattr(self.stream, "relayed", False), self.options.tailscale)
         self.pg.display.set_caption(f"Display :{self.options.disp}{name} - {self.width}x{self.height}{extra}")
 
     # ── other threads ──

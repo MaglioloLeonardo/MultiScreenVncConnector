@@ -23,13 +23,15 @@ NVENC, VAAPI and then libx265 in the same order as the SSH video mode.
 
 ## Choose the video path
 
-**Use RustDesk** keeps the SSH login and controls in the RustDesk tunnel.
-In **Auto** it also keeps video in that tunnel, trying Wolf and then VNC over SSH.
-Choose **VNC · UDP** explicitly for separate direct UDP video. This requires a
-reachable address for the display host. On any row choose **… → Video address
-for all displays…** to set a hostname or IP address without a port. Clearing
-the field restores the configured SSH host name. This setting also applies to
-direct Wolf sessions. It leaves SSH credentials and the RustDesk ID unchanged.
+Select the server once in **Tailscale…**. When the SSH route is Tailscale,
+the manager sends video to the same verified device and binds the sender to that
+device's Tailscale IPv4 address. Allow UDP 49020–49059 on the trusted VPN.
+A successful session shows **VNC · Tailscale UDP**.
+
+With **RustDesk backup**, an unreachable Tailscale SSH service switches to the
+RustDesk tunnel. Video stays on SSH, including when **VNC · UDP** was selected.
+The next Tailscale session can try UDP again. On a direct LAN without RustDesk
+use **… → Video address for all displays…** to select a separate video address.
 
 The receiver checks the first two IPv4 and IPv6 records in alternating order
 within the startup budget. A silent address gets 1.5 seconds to answer the
@@ -40,8 +42,8 @@ A working RustDesk TCP forward alone cannot guarantee UDP connectivity.
 
 ## Network and troubleshooting
 
-For direct video, restrict **UDP 49020–49059** to trusted viewers on the server network. Each active stream binds one available port. A server behind NAT needs
-the same external and internal port numbers forwarded to that host. The viewer
+For direct video, restrict **UDP 49020–49059** to trusted viewers on the server network. Each active stream binds one available port.
+Tailscale requires no public video port forwarding. The viewer
 sends the first packet, so it needs outbound UDP and return traffic. A tunnel
 that only forwards TCP cannot carry these packets. Use the actual host's address
 even when SSH travels through a relay.

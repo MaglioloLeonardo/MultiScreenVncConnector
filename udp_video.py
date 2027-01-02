@@ -7,6 +7,7 @@ import threading
 import time
 from pathlib import Path
 
+import tailnet
 from udp_sender import Cipher, MAX_REQUESTS, MTU, PORTS, PROBE, REQUEST, WINDOW
 
 
@@ -43,10 +44,12 @@ def _destinations(host):
                 yield family, addresses[i]
 
 
-def _launch(ipv6, capture):
+def _launch(ipv6, capture, bind=""):
     # Keep the Windows command line short. The helper and capture command travel
     # on SSH stdin followed by 64 random bytes. The keys never enter Python source.
-    code = SERVER.read_bytes() + f"\nrun({ipv6!r}, {capture!r})\n".encode()
+    if bind and (ipv6 or not tailnet.is_ip(bind)):
+        raise OSError("Invalid Tailscale sender address")
+    code = SERVER.read_bytes() + f"\nrun({ipv6!r}, {capture!r}, {bind!r})\n".encode()
     command = ("command -v python3 >/dev/null || { echo VTM:nopython; exit 3; }; "
                "exec python3 -I -u -c 'import sys, signal; signal.alarm(12); "
                f"exec(sys.stdin.buffer.read({len(code)}))' VTM-UDP")
@@ -163,7 +166,7 @@ class _Stream:
                 raise OSError("Invalid UDP capture parameters")
             capture = video_script(options, remote_port, width, height, udp=True)
             for family, address in _destinations(host):
-                command, source = _launch(family == socket.AF_INET6, capture)
+                command, source = _launch(family == socket.AF_INET6, capture, host if options.tailscale else "")
                 for attempt in range(2):
                     if self._closed:
                         return

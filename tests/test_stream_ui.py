@@ -33,6 +33,43 @@ class StreamUI(unittest.TestCase):
             self.root.after_cancel(timer)
         self.assertFalse(self.errors)
 
+    def test_tailnet_select_once_on_worker_and_restore(self):
+        import time
+
+        win, app = self.win, self.app
+        ip = "100.72.6.10"
+        seen = []
+
+        def devices():
+            seen.append(threading.current_thread())
+            return app.tailnet.Status("Running", (app.tailnet.Device(ip, "studio.team.ts.net", "studio"),))
+
+        def children(widget):
+            for child in widget.winfo_children():
+                yield child
+                yield from children(child)
+
+        with (mock.patch.object(app.tailnet, "status", side_effect=devices),
+              mock.patch.object(app.SERVER, "tailscale_host", ""), mock.patch.object(win, "_reconnect")):
+            self.settings["server"] = {"host": "example", "password": "protected"}
+            win.tail_button.invoke()
+            dialog = next(x for x in self.root.winfo_children()
+                          if isinstance(x, app.tk.Toplevel) and x.title() == "Tailscale")
+            combo = next(x for x in children(dialog) if isinstance(x, app.ttk.Combobox))
+            end = time.monotonic() + 2
+            while not combo.cget("values") and time.monotonic() < end:
+                self.root.update()
+                time.sleep(.01)
+            self.assertEqual(len(seen), 1)
+            self.assertIsNot(seen[0], threading.current_thread())
+            self.assertIn(ip, combo.cget("values")[1])
+            combo.current(1)
+            save = next(x for x in children(dialog) if isinstance(x, app.ttk.Button) and x.cget("text") == "Save")
+            save.invoke()
+            self.assertEqual(app.SERVER.tailscale_host, ip)
+            self.assertEqual(app.Settings(self.settings.path)["server"]["tailscale_host"], ip)
+            self.assertEqual(self.settings["server"]["password"], "protected")
+
     def test_select_individual_and_all(self):
         win, app = self.win, self.app
         self.assertEqual(win.all_mode.get(), "auto")

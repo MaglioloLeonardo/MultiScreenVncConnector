@@ -294,8 +294,9 @@ class Loopback(unittest.TestCase):
         display = int(os.environ["DISPLAY"].lstrip(":").split(".")[0])
         managed = int(os.environ.get("VTM_TEST_LOGICAL_DISPLAY", display))
         port = 5900 + managed if managed != display else 6004
+        ip = os.environ.get("VTM_TEST_TAIL_IP", "")
         opt = video_window.VideoOptions(managed, port, "", user="tester", backend="udp",
-                                        media_host="127.0.0.1", rustdesk=True)
+                                        media_host=ip or "127.0.0.1", tailscale=bool(ip))
         with mock.patch.object(video_window, "RfbInput", return_value=rfb):
             w = video_window.VideoWindow(opt, port, None, _LocalSSH)
             w.connect()

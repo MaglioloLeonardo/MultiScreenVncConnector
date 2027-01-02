@@ -278,7 +278,7 @@ class SavedSettings(unittest.TestCase):
     def test_everything_survives_a_restart(self):
         changes = {"profile": "fast", "transport": "udp", "use_rustdesk": False, "view_only": True, "fullscreen": True, "fit": False,
                    "auto_reconnect": True, "show_remote_cursor": True, "independent_pointers": True,
-                   "skip_version": "1.1.0",
+                   "skip_version": "1.1.0", "tailnet": {"a:1": ["SHA256:x", "100.72.4.10"]},
                    "controls": dict(shortcut="F11", opacity=40, enabled=False, size=125, auto_hide=False),
                    "names": {"103": "Office"}, "compression": {"102": False}, "screen_modes": {"103": "wolf"},
                    "user": "anna", "users": ["anna"], "passwords": {"anna": app.system.encrypt("anna", "hers")},

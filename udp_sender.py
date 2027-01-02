@@ -103,7 +103,7 @@ def _serve(sock, control, media, command):
             process.wait()
 
 
-def run(ipv6, command):
+def run(ipv6, command, bind=""):
     keys = sys.stdin.buffer.read(64)
     if len(keys) != 64:
         return
@@ -123,7 +123,7 @@ def run(ipv6, command):
             sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
         for port in PORTS:
             try:
-                sock.bind(("::" if ipv6 else "0.0.0.0", port))
+                sock.bind((bind or ("::" if ipv6 else "0.0.0.0"), port))
                 break
             except OSError:
                 continue

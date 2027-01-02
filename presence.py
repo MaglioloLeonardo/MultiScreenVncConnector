@@ -9,7 +9,7 @@ def script(ports: dict[int, int]) -> str:
 
     sshd makes the localhost connection under the login UID. This also works for
     compression (RFB still carries input), and ignores listening ports and ffmpeg.
-    Send only display numbers and account names back over SSH.
+    Include the server's VPN address for subsequent connections over Tailscale.
     """
     lookup = " ".join(f'p["{port:04X}"]={disp:d};' for disp, port in ports.items())
     return r"""
@@ -41,6 +41,8 @@ while read -r display uid; do
     name=$(id -nu "$uid" 2>/dev/null) || name="uid-$uid"
     echo "VTM:user $display $name"
 done
+ip -o -4 addr show dev tailscale0 up 2>/dev/null |
+    awk '$2 == "tailscale0" && $3 == "inet" {split($4, a, "/"); print "VTM:tailscale", a[1]}'
 echo VTM:done
 """.replace("LOOKUP", lookup)
 

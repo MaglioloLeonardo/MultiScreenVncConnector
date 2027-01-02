@@ -15,7 +15,8 @@ else:
 
 ROUTES = {"auto": ("wolf", "udp", "legacy"), "wolf": ("wolf",),
           "udp": ("udp", "legacy"), "legacy": ("legacy",)}
-LABELS = {"wolf-rd": "Wolf · RustDesk", "wolf-ssh": "Wolf · SSH",
+LABELS = {"wolf-ts": "Wolf · Tailscale UDP", "udp-ts": "VNC · Tailscale UDP",
+          "wolf-rd": "Wolf · RustDesk", "wolf-ssh": "Wolf · SSH",
           "wolf": "Wolf · UDP", "udp": "VNC · UDP", "legacy": "VNC · SSH", "raw": "VNC · Raw",
           "udp-fallback": "VNC · SSH (UDP unavailable)", "prepare": "Preparing…", "try-wolf": "Trying Wolf…", "try-udp": "Trying UDP…",
           "try-legacy": "Opening SSH…", "try-raw": "Opening VNC…"}
@@ -25,14 +26,18 @@ FROZEN = bool(getattr(sys, "frozen", False))
 def routes(mode, compressed, rustdesk=False):
     if not compressed:
         return ("raw",)
+    if rustdesk and mode == "udp":
+        return ("legacy",)
     if rustdesk and (mode == "auto" or mode not in ROUTES):
         return ("wolf", "legacy")
     return ROUTES.get(mode, ROUTES["auto"])
 
 
-def route_label(backend, rustdesk=False, relayed=False):
+def route_label(backend, rustdesk=False, relayed=False, tailscale=False):
     if backend == "wolf" and (rustdesk or relayed):
         backend = "wolf-rd" if rustdesk else "wolf-ssh"
+    elif tailscale and backend in ("wolf", "udp"):
+        backend += "-ts"
     return LABELS.get(backend, "VNC")
 
 

@@ -8,6 +8,7 @@ import threading
 import time
 from pathlib import Path
 
+import tailnet
 from pointer_session import PointerSession, SERVER, USER, parse
 
 
@@ -18,6 +19,9 @@ def bootstrap(options, key):
         "independent" if options.independent_pointers else "shared")
     # Keep secrets out of the command line and stay below Windows' argument
     # size limit. Only the two public Python modules go over the input pipe.
+    ip = options.media_host if options.tailscale else ""
+    if options.tailscale and (options.rustdesk or not tailnet.is_ip(ip)):
+        raise OSError("Invalid Tailscale video address")
     first = SERVER.read_bytes()
     second = Path(__file__).with_name("wolf_x11.py").read_bytes()
     loader = ("import sys,types,signal; signal.alarm(12); "
@@ -34,6 +38,8 @@ def bootstrap(options, key):
            '{ echo VTM:denied; exit 0; }; echo VTM:load; '
            f"exec python3 -I -u -c {shlex.quote(loader)} {options.disp} {mode} "
            f"VTM-{key}-{options.user} {int(options.show_remote_cursor)}")
+    if ip:
+        cmd += " " + shlex.quote(ip)
     return cmd, first + second
 
 
@@ -66,7 +72,7 @@ class WolfControl(PointerSession):
                 if marker in (b"VTM:missing", b"VTM:screen"):
                     reason = ("Wolf is not configured on the Linux server" if marker == b"VTM:missing"
                               else f"No Wolf profile for display :{self.options.disp} on this server")
-                    args = " --rustdesk" if self.options.rustdesk else ""
+                    args = " --tailscale" if self.options.tailscale or self.options.rustdesk else " --direct"
                     raise OSError(reason + ". On the Linux host, the desktop owner must run this from "
                                   "the extracted server release for X11 :2 to :5:\n\n"
                                   f"bash server/setup-desktop.sh{args} --autostart\n\n"

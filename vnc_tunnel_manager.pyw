@@ -28,6 +28,7 @@ if sys.platform == "win32":
 else:
     import system_linux as system
 import presence
+import tailnet
 import client_runtime as media
 import viewer_controls as controls
 import updater
@@ -63,6 +64,8 @@ class Server:
 
     media_host: str = ""           # optional direct LAN/VPN address for video
 
+    tailscale_host: str = ""       # optional Tailscale IPv4, device name or MagicDNS name
+
     # The two passwords, and whose they are for `system.encrypt`: a user cannot have these names.
     SECRETS = (("password", "the server"), ("rustdesk_password", "RustDesk on the server"))
 
@@ -85,6 +88,7 @@ class Server:
         users = tuple(users) if isinstance(users, list) else ()
         wrong = [key for key, right in (
             ("host", HOST_NAME.fullmatch(host)),
+            ("tailscale_host", not data.get("tailscale_host") or tailnet.valid(text("tailscale_host").strip())),
             ("media_host", not data.get("media_host") or HOST_NAME.fullmatch(text("media_host").strip())),
             ("ssh_port", re.fullmatch(r"[0-9]{1,5}", port) and 0 < int(port) < 65536),
             ("users", users and all(isinstance(name, str) and USER_NAME.fullmatch(name) for name in users)),
@@ -95,7 +99,8 @@ class Server:
             raise ValueError("This is not the file with the server's data.")
         if wrong:
             raise ValueError(f"In the file with the server's data, this is missing or wrong: {', '.join(wrong)}.")
-        return cls(host, int(port), users, text("password"), number, text("rustdesk_password"), text("media_host").strip())
+        return cls(host, int(port), users, text("password"), number, text("rustdesk_password"),
+                   text("media_host").strip(), text("tailscale_host").strip())
 
     @classmethod
     def read(cls, path: str | Path) -> "Server":
@@ -154,6 +159,7 @@ class Settings:
 
     DEFAULTS = {
         "server": {},           # how to reach it, with its passwords encrypted (see `Server`)
+        "tailnet": {},          # server identity -> [verified SSH fingerprint, advertised VPN address]
         "host_keys": {},        # "host:port" -> accepted fingerprint
         "plink_path": "",
         "viewer_path": "",
@@ -754,26 +760,26 @@ class RustDesk:
 
 
 class Route:
-    """Finds how to reach the SSH server: directly if it answers, otherwise inside RustDesk.
+    """Prefer a verified Tailscale peer. Keep RustDesk as the optional backup.
 
     There is one for all the tunnels, which call it from their threads, one at a time.
     """
-    DIRECT_TIMEOUT = 4
-    DIRECT_VALID = 30           # seconds during which a successful direct attempt is not repeated
     SHOW_AFTER = 25             # after this silence RustDesk is waiting for a person
     LOGIN_TIMEOUT = 170         # the server drops whoever has not logged in after 180 s
 
     def __init__(self, job: "system.ChildJob"):
+        self.settings = None
+        self._tail_cache = None
+        self._tail_until = 0.0
         self.rustdesk = RustDesk(job)
         self.use_rustdesk = False
         self.signing_in = False
         self._turn = threading.Lock()
         self._inside: set = set()               # tunnels now passing through RustDesk
-        self._direct_until = 0.0
         self._best = 0                          # target that answered last time
         self._signed_in = ""                    # token of a sign-in made since the program started
 
-    def address(self, who, stopped, say, log) -> tuple[str, int]:
+    def address(self, who, stopped, say, log, *, backup=False) -> tuple[str, int]:
         """Host and port for plink. `say` updates the row, `log` writes in the log.
 
         Whoever gets one must call `leave` when done with it.
@@ -786,7 +792,9 @@ class Route:
                 told = True
                 say("Waiting for you to finish signing in to RustDesk")
         try:
-            address = self._find(stopped, say, log)
+            address = (self._backup if backup else self._find)(stopped, say, log)
+            if isinstance(who, Session):
+                who.tailscale = not backup and address == self._tail_cache
             if address in [("127.0.0.1", port) for port in self.rustdesk.ports]:
                 self._inside.add(who)
             return address
@@ -849,12 +857,58 @@ class Route:
 
     def forget(self) -> None:
         """The server is another one: nothing learnt so far holds."""
-        self._best, self._direct_until = 0, 0.0
+        self._best = 0
+        self._tail_cache, self._tail_until = None, 0.0
+
+    def remembered(self):
+        if self.settings:
+            fingerprint = self.settings["host_keys"].get(host_id())
+            record = self.settings["tailnet"].get(host_id())
+            if (fingerprint and isinstance(record, list) and len(record) == 2 and
+                    record[0] == fingerprint and tailnet.is_ip(record[1])):
+                return record[1]
+        return ""
+
+    def peer(self, status):
+        # A manual selection is authoritative. Never substitute another device.
+        if SERVER.tailscale_host:
+            return status.resolve(SERVER.tailscale_host)
+        return status.resolve(self.remembered(), SERVER.host, SERVER.media_host)
 
     def _find(self, stopped, say, log) -> tuple[str, int]:
-        direct = SERVER.host, SERVER.ssh_port
-        if not SERVER.rustdesk_id:
-            return direct
+        if stopped():
+            raise RouteError("stopped", "")
+        if time.monotonic() >= self._tail_until:
+            self._tail_cache = None
+            say("Checking Tailscale")
+            info = tailnet.status()
+            ip = self.peer(info)
+            if ip:
+                for port in dict.fromkeys((22, SERVER.ssh_port)):
+                    if stopped():
+                        raise RouteError("stopped", "")
+                    if ssh_answer(ip, port, 1.8, lambda _: not stopped()) == "ssh":
+                        self._tail_cache = ip, port
+                        break
+                if not self._tail_cache:
+                    log("Tailscale device did not answer on SSH")
+            elif info.state == "Running":
+                log("No matching Tailscale device. Choose one in Tailscale or let verified SSH learn it.")
+            else:
+                log("Tailscale unavailable (" + info.state + ")")
+            self._tail_until = time.monotonic() + 5
+        if stopped():
+            raise RouteError("stopped", "")
+        if self._tail_cache:
+            log("connecting over Tailscale")
+            return self._tail_cache
+        return self._backup(stopped, say, log)
+
+    def _backup(self, stopped, say, log):
+        if not (SERVER.rustdesk_id and self.use_rustdesk):
+            if tailnet.is_ip(SERVER.host) or SERVER.host.lower().rstrip(".").endswith(".ts.net"):
+                raise RouteError("network", "Tailscale is unavailable. Check your device and SSH access.", True)
+            return SERVER.host, SERVER.ssh_port
         rustdesk = self.rustdesk
         reused = rustdesk.running()
         if not reused:
@@ -863,15 +917,6 @@ class Route:
                     and ssh_answer("127.0.0.1", RUSTDESK_MANUAL_PORT, 10, lambda _: not stopped()) == "ssh":
                 log(f"using the tunnel already open in RustDesk on port {RUSTDESK_MANUAL_PORT}")
                 return "127.0.0.1", RUSTDESK_MANUAL_PORT
-            if not self.use_rustdesk:
-                if time.monotonic() < self._direct_until:
-                    return direct
-                if ssh_answer(*direct, self.DIRECT_TIMEOUT, lambda _: not stopped()) == "ssh":
-                    self._direct_until = time.monotonic() + self.DIRECT_VALID
-                    return direct
-                if stopped():
-                    raise RouteError("stopped", "")
-                log("the server does not answer directly: going through RustDesk")
         say("Going through RustDesk")
         if reused:
             try:
@@ -1071,6 +1116,7 @@ class Session:
     def __init__(self, disp, plink, host_key, auto_reconnect, post, job, previous=None, route=None,
                  login=lambda: (SERVER.users[0], SERVER.password)):
         self.disp, self.port, self.plink = disp, port_for(disp), plink
+        self.tailscale = False
         self.endpoint = SERVER.host, SERVER.ssh_port       # where plink connects: it depends on the route
         self._host_key, self._auto_reconnect, self._login = host_key, auto_reconnect, login
         self._post_raw, self._job, self._previous, self._route = post, job, previous, route
@@ -1152,7 +1198,18 @@ class Session:
         try:
             self.endpoint = self._route.address(
                 self, self.stopped, lambda text: self._status(CONNECTING, detail=text), self._log)
-            return self._connect(output)
+            failure, output, duration = self._connect(output)
+            # A peer can drop after the banner probe. Never retry a rejected
+            # identity, host key or password on a different path.
+            if self.tailscale and failure.code in ("timeout", "refused", "dropped", "network", "dns"):
+                self._route._tail_until = 0.0
+                if not duration and not self.stopped() and SERVER.rustdesk_id and self._route.use_rustdesk:
+                    self._log("Tailscale connection failed before login. Trying the RustDesk backup.")
+                    self.endpoint = self._route.address(
+                        self, self.stopped, lambda text: self._status(CONNECTING, detail=text),
+                        self._log, backup=True)
+                    return self._connect(PlinkOutput(self.port))
+            return failure, output, duration
         except RouteError as exc:
             return exc.failure, output, 0
         finally:
@@ -1379,6 +1436,7 @@ def run_video(options: dict) -> int:
     failures = []
     transport = options.get("transport", "auto")
     rustdesk = options.get("rustdesk", False)
+    via_tail = not rustdesk and options.get("tailscale") is True and tailnet.is_ip(options.get("host"))
     routes = deque(media.routes(transport, compressed, rustdesk))
     udp_failed = False
     while routes:
@@ -1393,13 +1451,15 @@ def run_video(options: dict) -> int:
                 options["user"], tuple(options["users"]), None if compressed else profile.levels,
                 compressed or options["fit"], show_remote_cursor=options.get("show_remote_cursor", False),
                 independent_pointers=options.get("independent_pointers", False), icon=icon_parts(COLORS),
-                settings=options["settings"], media_host=SERVER.media_host or SERVER.host, backend=backend,
-                rustdesk=rustdesk)
+                settings=options["settings"], media_host=options["host"] if via_tail else SERVER.media_host or SERVER.host,
+                backend=backend, rustdesk=rustdesk, tailscale=via_tail)
 
             def connected():
                 label = "udp-fallback" if backend == "legacy" and udp_failed else backend
                 if backend == "wolf" and getattr(window.stream, "relayed", False) is True:
                     label = "wolf-rd" if rustdesk else "wolf-ssh"
+                elif via_tail and backend in ("wolf", "udp"):
+                    label = backend + "-ts"
                 media.report(options, label)
             window = VideoWindow(spec, options["vnc_port"],
                                  lambda script, user: RemoteCommand(options, script, user),
@@ -1409,7 +1469,7 @@ def run_video(options: dict) -> int:
             return 0
         except (VideoError, OSError) as exc:
             udp_failed |= backend == "udp"
-            label = media.route_label(backend, rustdesk)
+            label = media.route_label(backend, rustdesk, tailscale=via_tail)
             failures.append(f"{label} - {exc}")
             if backend == "wolf" and transport == "wolf":
                 # Keep Wolf only strict unless the operator chooses a one-off
@@ -1724,8 +1784,8 @@ class Row:
         title, _, hint = VIDEO_MODES[mode]
         _paint(self.video_button, text=title)
         route = app.media_label(disp)
-        if SERVER.rustdesk_id and app.route.use_rustdesk and mode in ("auto", "wolf"):
-            hint = "Wolf → SSH" if mode == "auto" else "Via RustDesk"
+        if mode == "auto":
+            hint = "Wolf → VNC"
         _paint(self.route, text=route or hint, foreground=COLORS["accent" if route else "muted"])
         if route:
             text = text.removesuffix(" Screen open, compressed.").removesuffix(" Screen open.")
@@ -1747,6 +1807,7 @@ class TunnelManagerApp:
         self.settings = settings or Settings()
         self.job = system.ChildJob()
         self.route = Route(self.job)
+        self.route.settings = self.settings
         self.route.use_rustdesk = self.settings["use_rustdesk"]
         self.events: queue.Queue = queue.Queue()
         self.sessions: dict[int, Session] = {}
@@ -1845,10 +1906,12 @@ class TunnelManagerApp:
         self.user_var = tk.StringVar(self.master)
         self.address = ttk.Label(account, style="Muted.TLabel", width=1, wraplength=px(460))
         self.address.grid(row=0, column=2, sticky="ew", padx=(px(6), 0))
+        self.tail_button = ttk.Button(account, text="Tailscale…", command=self.open_tailnet)
+        self.tail_button.grid(row=0, column=3, padx=(px(8), 0))
         self.rustdesk_var = tk.BooleanVar(value=self.route.use_rustdesk)
-        self.rustdesk_option = ttk.Checkbutton(account, text="Use RustDesk", variable=self.rustdesk_var,
+        self.rustdesk_option = ttk.Checkbutton(account, text="RustDesk backup", variable=self.rustdesk_var,
                                                command=self._rustdesk_changed)
-        self.rustdesk_option.grid(row=0, column=3, padx=(px(8), 0))
+        self.rustdesk_option.grid(row=0, column=4, padx=(px(8), 0))
         self.rustdesk_available = None
         self.update_button = ttk.Button(head, text="Update…", width=14, style="Action.TButton", command=self.check_updates)
         self.update_button.grid(row=0, column=1, sticky="ns", padx=(px(8), 0))
@@ -2308,6 +2371,133 @@ class TunnelManagerApp:
             row=8, column=2, sticky="e")
         make_modal(dialog)
 
+    def _choose_tailnet(self, value):
+        if not SERVER.host:
+            raise ValueError("Choose a connection file in Required programs first.")
+        if value and not tailnet.valid(value):
+            raise ValueError("Choose a Tailscale device, its IPv4 address or its MagicDNS name.")
+        if value != SERVER.tailscale_host:
+            SERVER.tailscale_host = value
+            self._save("server", {**self.settings["server"], "tailscale_host": value})
+        self.route.forget()
+        self._reconnect()
+        self.render()
+
+    def open_tailnet(self):
+        dialog = tk.Toplevel(self.master, bg=COLORS["bg"])
+        dialog.title("Tailscale")
+        dialog.transient(self.master)
+        dialog.resizable(False, False)
+        px = self.px
+        box = ttk.Frame(dialog, padding=px(18))
+        box.pack(fill="both", expand=True)
+        box.columnconfigure(0, weight=1)
+        ttk.Label(box, text="Tailscale", style="Title.TLabel").grid(row=0, column=0, sticky="w")
+        refresh = ttk.Button(box, text="Refresh", command=lambda: run(False))
+        refresh.grid(row=0, column=1, padx=(0, px(8)))
+        connect = ttk.Button(box, text="Connect", command=lambda: run(True))
+        connect.grid(row=0, column=2, sticky="e")
+        info = ttk.Label(box, style="Muted.TLabel", wraplength=px(490), width=58)
+        info.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(px(12), px(18)))
+        ttk.Label(box, text="Server device", style="Section.TLabel").grid(row=2, column=0, sticky="w")
+        target = ttk.Combobox(box, width=48)
+        target.grid(row=3, column=0, columnspan=3, sticky="ew", pady=px(6))
+        automatic = "Automatic (verified SSH)"
+        target.set(SERVER.tailscale_host or automatic)
+        choices = {automatic: ""}
+        detail = ttk.Label(box, style="Muted.TLabel", wraplength=px(490),
+                           text="Choose once for all four displays. Automatic uses a matching device name "
+                                "or learns the server address over verified SSH. Sign-in stays with Tailscale.")
+        detail.grid(row=4, column=0, columnspan=3, sticky="ew", pady=(0, px(16)))
+        joining = False
+        current = None
+        results = queue.Queue()
+
+        def run(join):
+            nonlocal joining
+            checking = join and current and current.state == "Running"
+            value = target.get().strip()
+            address = ""
+            if checking:
+                value = choices.get(value, value)
+                address = current.resolve(value) if value else self.route.peer(current)
+                if not address:
+                    info.configure(text="Choose a device in your Tailscale network first.")
+                    return
+            join = join and not checking
+            if join:
+                joining = True
+                self.route.forget()
+            connect.configure(state="disabled")
+            refresh.configure(state="disabled")
+            info.configure(text="Complete sign-in in your browser if prompted." if join else "Checking Tailscale…")
+
+            def worker():
+                if checking:
+                    results.put(tailnet.path_check(address))
+                else:
+                    if join:
+                        tailnet.connect()
+                    results.put(tailnet.status())
+
+            threading.Thread(target=worker, name="tailscale", daemon=True).start()
+            dialog.after(75, receive)
+
+        def receive():
+            nonlocal joining, current
+            try:
+                status = results.get_nowait()
+            except queue.Empty:
+                dialog.after(125, receive)
+                return
+            refresh.configure(state="normal")
+            connect.configure(state="normal")
+            if isinstance(status, str):
+                info.configure(text=status)
+                return
+            current = status
+            online = status.state == "Running"
+            connect.configure(text="Check path" if online else "Download" if status.state == "Missing" else "Connect")
+            value = choices.get(target.get(), target.get())
+            choices.clear()
+            choices[automatic] = ""
+            for dev in status.devices:
+                title = dev.dns.split(".")[0] or dev.host or "Device"
+                choices[f"{title}  ·  {dev.ip}"] = dev.ip
+            target.configure(values=list(choices))
+            target.set(next((name for name, ip in choices.items() if ip == value), value))
+            if online:
+                address = self.route.peer(status)
+                text = (f"Connected to Tailscale. Server device found at {address}." if address else
+                        "Connected to Tailscale. Choose the server device below to use UDP on the first connection.")
+            elif status.state == "Missing":
+                text = "Install Tailscale on this computer, sign in, then click Refresh."
+            elif status.state == "NeedsMachineAuth":
+                text = "Your Tailscale administrator needs to approve this device."
+            elif joining:
+                text = ("Open the Tailscale app and sign in, then click Refresh." if sys.platform == "win32" else
+                        "Start Tailscale with sudo tailscale up in a terminal, then click Refresh.")
+            else:
+                text = "Tailscale is offline. Click Connect to use your system account."
+            info.configure(text=text)
+            joining = False
+
+        def save():
+            value = target.get().strip()
+            try:
+                self._choose_tailnet(choices.get(value, value))
+            except ValueError as exc:
+                messagebox.showerror("Tailscale", str(exc), parent=dialog)
+                return
+            dialog.destroy()
+
+        ttk.Button(box, text="Cancel", command=dialog.destroy).grid(row=5, column=0, sticky="w")
+        title = "Save and reconnect" if any(self.is_active(d) for d in DISPLAYS) else "Save"
+        ttk.Button(box, text=title, style="Action.TButton", command=save).grid(row=5, column=1, columnspan=2, sticky="e")
+        dialog.bind("<Escape>", lambda _: dialog.destroy())
+        make_modal(dialog)
+        run(False)
+
     def _rustdesk_changed(self) -> None:
         value = self.rustdesk_var.get()
         self.route.use_rustdesk = value
@@ -2399,8 +2589,8 @@ class TunnelManagerApp:
         if selected != self.all_mode.get():
             self.all_mode.set(selected)
         via_rd = bool(SERVER.rustdesk_id and self.route.use_rustdesk)
-        note = {"auto": "Wolf via RustDesk, then VNC over SSH." if via_rd else "Wolf, VNC over UDP, then SSH.",
-                "wolf": "Wolf via RustDesk." if via_rd else "Wolf with no automatic fallback.",
+        note = {"auto": "Tailscale UDP, then SSH if needed." if via_rd else "Wolf, VNC over UDP, then SSH.",
+                "wolf": "Wolf over Tailscale or RustDesk." if via_rd else "Wolf with no automatic fallback.",
                 "udp": "Direct UDP video, then SSH if blocked.",
                 "legacy": "VNC with H.265 video over SSH.",
                 "raw": "Classic VNC without H.265.",
@@ -2765,7 +2955,7 @@ class TunnelManagerApp:
         self.viewer_thread.start()
 
     def _read_viewers(self, key, plink, endpoint, login) -> None:
-        result, password_file, refused = None, "", False
+        result, password_file, refused, learned = None, "", False, ""
         try:
             password_file = write_password_file(plink, login[1])
             if not password_file:       # no background passwords on the command line
@@ -2786,7 +2976,9 @@ class TunnelManagerApp:
                     proc.kill()
                     return
                 if proc.returncode == 0:
-                    result = presence.parse(output.decode("utf-8", "replace"), DISPLAYS)
+                    output = output.decode("utf-8", "replace")
+                    result = presence.parse(output, DISPLAYS)
+                    learned = tailnet.advertised(output)
                 else:
                     # Pause polling after a rejected login to avoid repeated attempts.
                     failure = PlinkOutput(0)
@@ -2796,13 +2988,18 @@ class TunnelManagerApp:
             pass
         finally:
             forget_password_file(password_file)
-            self._post(None, "viewers", (key, result, refused))
+            self._post(None, "viewers", (key, result, refused, learned))
 
-    def _viewers_ready(self, key, result, refused) -> None:
+    def _viewers_ready(self, key, result, refused, learned="") -> None:
         self.checking_viewers = False
         if key != self._presence_key():
             self._refresh_viewers()
             return
+        if (result is not None and not refused and key[2] and not SERVER.tailscale_host and
+                tailnet.is_ip(learned) and self.route.remembered() != learned):
+            self._save("tailnet", {**self.settings["tailnet"], key[0]: [key[2], learned]})
+            self.route._tail_until = 0.0
+            self.log("Verified the server's Tailscale address. New tunnels will try it first.")
         if refused:
             self.refused_viewer_key = key
             self.log("User checks paused after SSH refused access. Open a tunnel to resume.")
@@ -2828,7 +3025,11 @@ class TunnelManagerApp:
         if st.state == OPEN:
             if st.detail:
                 return "busy", st.detail, "Close tunnel", True, False
-            return "ok", f"Tunnel open {duration(now - st.when)}.{screen}", "Close tunnel", True, False
+            session = self.sessions.get(disp)
+            name = "Tailscale" if getattr(session, "tailscale", False) is True else (
+                "RustDesk" if session and SERVER.rustdesk_id and session.endpoint[0] == "127.0.0.1"
+                and self.route.use_rustdesk else "Tunnel")
+            return "ok", f"{name} open {duration(now - st.when)}.{screen}", "Close tunnel", True, False
         if st.state == WAITING:
             left = max(0, round(st.when - now))
             return "busy", f"{st.detail} Trying again in {left} s.", "Close tunnel", True, False
@@ -2864,7 +3065,11 @@ class TunnelManagerApp:
         through = bool(rustdesk.proc or rustdesk.signing)
         user = self.settings.user() or "Choose…"
         _paint(self.user_button, text=user)
-        address = (f"on {SERVER.host}, port {SERVER.ssh_port}" + (", through RustDesk" if through else "")
+        paths = {getattr(self.sessions.get(d), "tailscale", False) is True
+                 for d in DISPLAYS if self.status[d].state == OPEN}
+        path = (", through Tailscale" if paths == {True} else ", through RustDesk" if through and True not in paths
+                else ", multiple routes" if len(paths) > 1 else "")
+        address = (f"on {SERVER.host}, port {SERVER.ssh_port}" + path
                    if SERVER.host else "Choose a connection file in Required programs.")
         _paint(self.address, text=address)
         if through:
@@ -3110,6 +3315,7 @@ class TunnelManagerApp:
                         self._need_own_tunnel()
                         return
                     host, port = self.sessions[disp].endpoint
+                    options["tailscale"] = getattr(self.sessions[disp], "tailscale", False) is True
                     options["rustdesk"] = bool(SERVER.rustdesk_id and host == "127.0.0.1" and
                                                (settings["use_rustdesk"] or port == RUSTDESK_MANUAL_PORT
                                                 or (host, port) != (SERVER.host, SERVER.ssh_port)))

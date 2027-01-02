@@ -97,7 +97,8 @@ class Input(mpx.Pointers):
 
 
 def run():
-    display, mode, label, cursor = sys.argv[1:]
+    display, mode, label, cursor = sys.argv[1:5]
+    tail_ip = sys.argv[5] if len(sys.argv) > 5 else ""
     if display not in ("102", "103", "104", "105") or mode not in ("shared", "independent", "view", "watch"):
         raise ValueError("Invalid request")
     folder = ROOT / pwd.getpwuid(os.getuid()).pw_name
@@ -128,7 +129,11 @@ def run():
             for sig in (signal.SIGHUP, signal.SIGTERM):
                 signal.signal(sig, mpx.stop)
             ctypes.CDLL(None).prctl(15, ("vtm-wolf-" + display).encode(), 0, 0, 0)
-            if profile.get("ssh_video") is True:
+            if tail_ip and tail_ip == profile.get("tailscale_ip"):
+                # This login has a native Wolf binding on the verified VPN endpoint.
+                # Keep the installed profile unchanged for simultaneous SSH sessions.
+                profile["ssh_video"] = False
+            elif profile.get("ssh_video") is True:
                 # The relay performs mutual TLS locally. Keep key material here.
                 profile = {k: profile[k] for k in ("version", "app", "width", "height", "ssh_video")}
             print("VTM:profile " + json.dumps(profile, separators=(",", ":")), flush=True)

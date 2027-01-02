@@ -12,24 +12,34 @@ args=(--user "$(id -un)")
 bind=
 plan=false
 rustdesk=false
+tailscale=false
 direct=false
 while (( $# )); do
     case "$1" in
         --plan) plan=true ;;
         --autostart) args+=(--autostart) ;;
+        --tailscale) tailscale=true ;;
         --rustdesk) rustdesk=true ;;
         --direct) direct=true ;;
         --bind) bind="${2:?Missing private IPv4 address}"; shift ;;
         --user) args+=(--user "${2:?Missing additional authorized SSH login}"); shift ;;
         --authority) auth="${2:?Missing path to the Xauthority file}"; shift ;;
-        *) echo "Usage: bash server/setup-desktop.sh [--plan] [--autostart] [--rustdesk | --direct | --bind IP] [--user EXTRA_LOGIN] [--authority PATH]"
+        *) echo "Usage: bash server/setup-desktop.sh [--plan] [--autostart] [--tailscale | --rustdesk | --direct | --bind IP] [--user EXTRA_LOGIN] [--authority PATH]"
            exit 2 ;;
     esac
     shift
 done
-# Default to the loopback relay. No empty IP prompt, no public listener.
-if ! "$direct" && [[ -z "$bind" ]]; then rustdesk=true; fi
-if "$rustdesk"; then
+# Choose the signed-in VPN interface, never the default LAN or a public listener.
+if ! "$direct" && ! "$rustdesk" && [[ -z "$bind" ]]; then tailscale=true; fi
+if "$tailscale"; then
+    if "$rustdesk" || "$direct" || [[ -n "$bind" ]]; then
+        echo "Use --tailscale by itself. It already includes the RustDesk backup." >&2
+        exit 2
+    fi
+    args+=(--tailscale)
+    bind=127.0.0.1
+    echo "Tailscale mode. Wolf uses tailscale0 for native video and loopback for the RustDesk backup."
+elif "$rustdesk"; then
     if "$direct" || [[ -n "$bind" ]]; then echo "Omit --direct and --bind when using RustDesk." >&2; exit 2; fi
     args+=(--rustdesk)
     bind=127.0.0.1
@@ -62,8 +72,10 @@ for display in 102 103 104 105; do
         exit 1
     fi
 done
-if "$rustdesk"; then
-    echo "All four Wolf profiles passed verification. Select Use RustDesk and Wolf only in the manager."
+if "$tailscale"; then
+    echo "All four profiles verified. Open Tailscale in the manager and leave the stream on Auto."
+elif "$rustdesk"; then
+    echo "All four profiles verified. Select RustDesk backup and Wolf only in the manager."
 else
     echo "All four Wolf profiles passed verification. Select Wolf only with a direct route."
 fi

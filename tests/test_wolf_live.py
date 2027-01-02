@@ -58,6 +58,7 @@ class Desktop(unittest.TestCase):
         import presence
 
         user = pwd.getpwuid(os.getuid()).pw_name
+        vpn = os.environ.get("VTM_TEST_TAIL_IP", "")
         os.environ.update(DISPLAY=f":{actual}", XAUTHORITY=f"/etc/vtm-wolf/users/{user}/Xauthority")
         root = tk.Tk(screenName=f":{actual}")
         self.addCleanup(root.destroy)
@@ -74,9 +75,10 @@ class Desktop(unittest.TestCase):
         for independent in (False, True):
             with self.subTest(independent=independent):
                 opt = VideoOptions(number, number + 5900, "", user=user, independent_pointers=independent,
-                                   rustdesk=os.environ.get("VTM_TEST_RELAY") == "1")
+                                   rustdesk=os.environ.get("VTM_TEST_RELAY") == "1",
+                                   tailscale=bool(vpn), media_host=vpn)
                 events = queue.Queue()
-                ctrl, stream, frame = wolf.open_wolf(opt, "127.0.0.1", LocalRemote,
+                ctrl, stream, frame = wolf.open_wolf(opt, vpn or "127.0.0.1", LocalRemote,
                                                       lambda *msg: events.put(msg))
                 try:
                     self.assertTrue(ctrl.ready)
@@ -117,7 +119,7 @@ class Desktop(unittest.TestCase):
                     self.assertEqual(read.stdout.decode(), "VTM test ✓")
                     for _ in range(10):
                         self.assertEqual(stream.read_frame().width, ctrl.width)
-                    print(f"Verified Wolf {number} → :{actual} HEVC, input, clipboard and presence", frame.width, frame.height,
+                    print(f"Verified Wolf {vpn or 'local'} {number} → :{actual} HEVC, input, clipboard and presence", frame.width, frame.height,
                           "independent" if independent else "shared")
                 finally:
                     stream.close()

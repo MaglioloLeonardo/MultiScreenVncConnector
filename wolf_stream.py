@@ -208,6 +208,9 @@ def open_wolf(options, host, start_remote, post):
     stream = None
     try:
         profile = control.connect()
+        if options.tailscale and (profile.get("ssh_video") is True or profile.get("tailscale_ip", host) != host):
+            raise OSError("Wolf is not listening on this Tailscale address. Check the server's "
+                          "Tailscale sign-in and the --tailscale setup.")
         if profile.get("ssh_video") is True:
             if profile.get("version") != 1 or profile.get("app") != f"VTM {options.disp}":
                 raise OSError("The Wolf relay profile does not match the display")

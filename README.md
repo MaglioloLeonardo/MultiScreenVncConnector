@@ -1,6 +1,6 @@
 # VNC Tunnel Manager
 
-**3.0.4** streams Linux X11 desktops to Windows and Linux. Manager displays
+**4.0.0** streams Linux X11 desktops to Windows and Linux. Manager displays
 `102`–`105` can show X11 `:2`–`:5` or a custom set of desktops.
 Multiple viewers can work on the same applications with shared or independent input.
 
@@ -14,22 +14,24 @@ Keep the connection file private and separate from the download.
    a separate SSH login and set up only the screens everyone in the group can access.
    For existing desktops `:2`–`:5`, the [optional boot service](server/README.md#start-wolf-after-the-desktops-at-every-boot)
    waits for all four authenticated displays before starting Wolf.
-2. On the client, load `connection.json` or keep your saved 2.x settings. Use a trusted LAN
-   or encrypted VPN for direct Wolf, or choose **Use RustDesk** with the
-   [RustDesk server setup](server/README.md#use-wolf-through-rustdesk).
-   Verify the SSH host key on first connection.
-3. Select **Auto** in the row’s **Video mode** menu. Click **Open screen**.
+2. Install [Tailscale](https://tailscale.com/download) on each PC and sign in to a network
+   that can reach the display host. Use your saved settings or load `connection.json`.
+   In **Tailscale…**, choose the server device once and click **Save**.
+   If a name already matches, leave **Automatic** selected.
+3. Leave **RustDesk backup** checked if you have the server's RustDesk ID.
+   Select **Auto** and click **Open screen**. Verify the SSH fingerprint on first use.
    The row shows the active video route and the names of connected users.
 
-Existing hosts can use the [VNC fallback with encrypted UDP video](server/UDP.md).
-With a RustDesk tunnel, **Auto** tries the Wolf relay and then **VNC · SSH**.
-With a direct connection it tries Wolf, **VNC · UDP** and then **VNC · SSH**.
-If you explicitly choose **VNC · UDP**, video uses a separate direct network path.
-Use the row's **… → Video address for all displays…** to set the address if needed.
-RustDesk continues to carry the controls. The client keeps H.265 over SSH when
-the direct path fails. The caption below the selector identifies the active route.
-The server setup runs separately from client updates. The manager never installs
-services, opens firewall ports or replaces a desktop on the server by itself.
+| Available connection | Auto video order |
+| --- | --- |
+| Tailscale | Wolf · Tailscale UDP → VNC · Tailscale UDP → VNC · SSH |
+| RustDesk backup | Wolf · RustDesk → VNC · SSH |
+| Direct LAN or VPN with no RustDesk backup | Wolf · UDP → VNC · UDP → VNC · SSH |
+
+The [VNC UDP fallback](server/UDP.md) uses authenticated H.265 packets. A blocked video
+port keeps controls and fallback video on the existing SSH connection. RustDesk only
+starts if Tailscale cannot reach the SSH service and the backup is configured.
+Client updates leave the server services, firewall and desktops alone.
 
 ## GitHub updates
 
@@ -72,6 +74,7 @@ This is what it looks like (`connection.example.json`):
 ```json
 {
     "host": "server.example.com",
+    "tailscale_host": "",
     "media_host": "",
     "ssh_port": 22,
     "users": ["anna", "bob"],
@@ -81,9 +84,10 @@ This is what it looks like (`connection.example.json`):
 }
 ```
 
+- Optional `tailscale_host` selects one device by Tailscale IPv4, device name or full MagicDNS name.
+  Leave it empty for automatic matching. **Tailscale…** also lets you select the device.
 - Set `media_host` to a separate LAN or VPN address when the direct video route differs from `host`.
-  Leave it empty or omit it to use `host` for direct video. The RustDesk relay does
-  not use a separate media address.
+  Leave it empty to use `host` for direct video. Tailscale and RustDesk ignore this video override.
 - `users`: the user names the program suggests, the usual one first. Others can be added in the window.
 - `password`: every user starts with this one. Its first 8 characters are also the VNC password of the displays.
 - `rustdesk_id`: empty, or left out, to do without RustDesk. Its password is not the SSH one.
@@ -100,6 +104,7 @@ it on another PC, copy it there with the file of the server's data.
 |---|---|
 | Python, PyAV, pygame-ce | Not needed: they are inside the exe |
 | plink (PuTTY) | Inside the exe; if the PC has a newer one, that one is used |
+| Tailscale | Install the network client once. VTM uses the signed-in system service |
 | RustDesk | Inside the exe, nothing to install. **Required programs…** also says whether you are signed in |
 | TightVNC Viewer | Optional for standard VNC with the toolbar and both pointer options off and the default shortcut. If absent, the built-in viewer handles this mode too |
 
@@ -109,8 +114,8 @@ The first time, Windows may show "Windows protected your PC", because the exe ha
 ## Starting on Linux
 
 The file is **`vnc-tunnel-manager`**, for 64-bit Intel and AMD PCs with Ubuntu 22.04, Linux Mint 21, Debian 12 or
-later. It also starts on Fedora 43. There is nothing to install: plink, RustDesk and what shows the displays are
-inside.
+later. It also starts on Fedora 43. Plink, RustDesk and the viewer are bundled.
+The Tailscale network service is installed separately on both operating systems.
 
 After copying it to a PC, allow it to run, once. From a terminal in its folder:
 
@@ -299,15 +304,46 @@ sending the password.
 
 ## How SSH reaches the server
 
-**Use RustDesk** is enabled by default for connections with a RustDesk ID.
-This skips the direct SSH probe. The client can reuse a RustDesk tunnel on
-local port 2222 or start its bundled RustDesk and forward SSH through it.
-The manager tries port 22 and the configured SSH port on the remote side.
-The Wolf relay and **VNC · SSH** both use this tunnel.
+### Tailscale first
 
-Clear **Use RustDesk** to try direct SSH first, with RustDesk as a backup.
-An explicit **VNC · UDP** selection still needs a direct UDP route. Changing
-the checkbox reconnects active tunnels.
+Open **Tailscale…**. **Download** opens the official installer page if the service
+is missing. **Connect** requests a normal sign-in through the installed client.
+On Linux, if the service requires administrative access, run `sudo tailscale up`
+in a terminal, complete sign-in and click **Refresh**. Each user can use their
+own Tailscale identity. The administrator can [share just the display host](https://tailscale.com/docs/features/sharing).
+You still need your usual SSH account. No Tailscale auth keys, passwords or
+browser cookies belong in the connection file.
+
+The client reads the [local device list](https://tailscale.com/docs/reference/tailscale-cli)
+in the background. Automatic matching uses exact, unambiguous names and addresses.
+An existing client can connect through RustDesk once. During the next successful viewer
+check the verified SSH server advertises its Tailscale address. The manager remembers
+it with the accepted host fingerprint for future connections. Changing the fingerprint
+invalidates this association. A manually selected device always takes priority.
+No device list is uploaded or saved. The local service manages account persistence.
+If access expires, sign in again. For a dedicated Windows machine, see
+[Run unattended](https://tailscale.com/docs/how-to/run-unattended).
+
+Every new tunnel tries the Tailscale device, first on SSH port 22, then the
+configured port. A group of simultaneous requests shares the probe for five seconds.
+Existing streams stay on their original path. Use **Restart tunnel** or
+**Save and reconnect** to switch immediately. A refused password or changed
+host key stops the login. **Auto reconnect** remains optional and off by default.
+
+**Check path** runs a short Tailscale ping to the selected device. A UDP video label
+describes the application transport. The underlying [Tailscale connection](https://tailscale.com/docs/reference/connection-types)
+may use a relay while negotiating or when a direct connection is impossible.
+The test reports the last observed path. A successful ping alone does not test SSH
+or Wolf port permissions.
+
+### RustDesk backup
+
+**RustDesk backup** is enabled by default for connections with a RustDesk ID.
+The client can reuse a RustDesk tunnel on local port 2222 or start its bundled
+RustDesk and forward SSH through it. The Wolf relay and VNC over SSH keep video
+inside that tunnel. **VNC · UDP** uses H.265 over SSH while on RustDesk.
+Clear the checkbox to allow the configured direct SSH address as the fallback
+instead. Changing the checkbox reconnects active tunnels.
 
 One RustDesk serves all the displays and closes with the last tunnel. Used this way, it does **not** let
 anyone control this PC. If it has to ask you something, its window appears by itself; **Show RustDesk**

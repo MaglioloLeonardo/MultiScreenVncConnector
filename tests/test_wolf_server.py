@@ -89,6 +89,43 @@ class WolfServer(unittest.TestCase):
                      boot=dict(owner=self.login, authority=str(path), gpu=None))
         self.assertTrue(wolf.boot_options(state).rustdesk)
 
+    def test_tailscale_native_and_loopback_across_boot(self):
+        path = self.work / "source"
+        path.touch()
+        flags = ["--user", self.login, "--tailscale", "--autostart", "--all-displays", str(path)]
+        args = wolf.options(flags)
+        self.assertTrue(args.rustdesk and args.tailscale)
+        for extra in (["--bind", "192.168.10.11"], ["--rustdesk"]):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                wolf.options(flags + extra)
+        with mock.patch.object(subprocess, "run") as call:
+            for iface, ip, expected in (("eth0", "100.72.10.2", ""), ("tailscale0", "192.168.1.1", ""),
+                                        ("tailscale0", "100.72.10.2", "100.72.10.2")):
+                call.return_value.stdout = f"7: {iface}    inet {ip}/32 scope global {iface}"
+                self.assertEqual(wolf.tail_address(), expected)
+            call.side_effect = FileNotFoundError()
+            self.assertEqual(wolf.tail_address(), "")
+        for i, ip in enumerate(("100.72.10.2", "")):
+            stage = self.work / str(i)
+            stage.mkdir()
+            with (mock.patch.object(wolf, "tail_address", return_value=ip), mock.patch.object(subprocess, "run"),
+                  contextlib.redirect_stdout(io.StringIO())):
+                state = wolf.build(stage, args, {"103": os.urandom(16)}, {"103": (1280, 720)}, None)
+            self.assertTrue(wolf.boot_options(state).tailscale)
+            profile = json.loads((stage / "users" / self.login / "103.json").read_text())
+            self.assertEqual(profile.get("tailscale_ip", ""), ip)
+            self.assertTrue(profile["ssh_video"])
+            config = (stage / "compose.yaml").read_text()
+            self.assertEqual(config.count('"127.0.0.1:'), 5)
+            self.assertEqual(config.count('"100.72.10.2:'), 5 if ip else 0)
+            self.assertNotIn("0.0.0.0:", config)
+        self.assertIn("tailscaled.service", wolf.boot_unit(True, True))
+        self.assertNotIn("tailscaled.service", wolf.boot_unit(True))
+        self.assertIn("--refresh-tailnet", wolf.tail_units()[0][2])
+        for bad in ("0.0.0.0", "192.168.1.1", "2001:db8::1"):
+            with self.assertRaises(ValueError):
+                wolf.compose("127.0.0.1", None, tail_ip=bad)
+
     def test_boot_waits_for_two_matching_authenticated_desktop_groups(self):
         old = ({"103": os.urandom(16)}, {"103": (640, 480)})
         new = ({"103": os.urandom(16)}, {"103": (640, 480)})

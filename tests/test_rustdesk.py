@@ -156,7 +156,7 @@ class ThroughRustDesk(unittest.TestCase):
         self.patch(app.SERVER, "rustdesk_id", f"127.0.0.1:{self.peer.port}")
         self.patch(app.SERVER, "ssh_port", free_port())            # nobody answers here
         self.patch(app, "port_for", self.ports.get)
-        self.patch(app.Route, "DIRECT_TIMEOUT", 1)
+        self.patch(app.tailnet, "status", lambda: app.tailnet.Status("Stopped"))
 
         self.settings = app.Settings(Path(self.home) / "settings.json")
         self.settings["host_keys"] = {app.host_id(): self.server.fingerprint}
